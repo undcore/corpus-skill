@@ -1,0 +1,527 @@
+"""Build, verify and search a local, source-linked Markdown corpus."""
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
+from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:
+    from . import parsers as p
+else:
+    import parsers as p
+
+DEFAULTS = """
+.* __pycache__ node_modules venv *.pem *.key *.p12 *.pfx *.kdbx *.jks *.keystore
+id_rsa* id_ed25519* id_ecdsa* *credential* *secret* *password* *private_key*
+*api_key* *access_token* token.* tokens.* *.env *.env.* *.auth *.cookie cookies.*
+*개인정보* *비밀번호* *주민등록* *-wal *-shm *-journal *.kdb *.ppk *.p8
+*api-key* *access-token* *private-key* *.ovpn *.gpg *.asc *.p7b
+""".split()
+DATABASES = ["*.db", "*.sqlite", "*.sqlite3"]
+STATE = ".corpus-state.json"
+MANIFEST = "MANIFEST.jsonl"
+BAD = {"failed", "unsupported", "needs_ocr", "needs_review", "partial"}
+UTF = "utf-8"
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def digest(value):
+    return hashlib.sha256(value.encode(UTF)).hexdigest()
+
+
+def linked(path):
+    return path.is_symlink() or bool(
+        getattr(path.lstat(), "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def scan(src, extra, include_sqlite=False):
+    rules = DEFAULTS + extra + ([] if include_sqlite else DATABASES)
+    ignore = src / ".corpusignore"
+    if ignore.is_file() and not linked(ignore):
+        rules += [
+            s
+            for line in ignore.read_text(encoding="utf-8-sig").splitlines()
+            if (s := line.strip()) and not s.startswith("#")
+        ]
+    rules = [rule.casefold().replace("\\", "/").removeprefix("./").strip("/") for rule in rules]
+    files = {}
+    skipped = 0
+
+    def walk(folder):
+        nonlocal skipped
+        for path in sorted(folder.iterdir()):
+            rel = path.relative_to(src).as_posix()
+            if linked(path) or any(
+                fnmatch.fnmatchcase((rel if "/" in rule else path.name).casefold(), rule)
+                for rule in rules
+            ):
+                skipped += 1
+                continue
+            if path.is_dir():
+                walk(path)
+            elif path.is_file():
+                files[rel] = path
+            else:
+                skipped += 1
+
+    walk(src)
+    return files, skipped
+
+
+def tools():
+    langs = []
+    if p.TESSERACT:
+        try:
+            code, out, _ = p.run([p.TESSERACT, *p.TESS_ARGS, "--list-langs"], timeout=10)
+            if not code:
+                langs = sorted(
+                    s.strip()
+                    for s in out.decode(UTF, "replace").splitlines()
+                    if re.fullmatch(r"[\w/-]+", s.strip())
+                )
+        except (OSError, p.subprocess.TimeoutExpired):
+            pass
+    return {
+        "python": sys.version.split()[0],
+        "pandoc": bool(p.PANDOC),
+        "pdftotext": bool(p.PDFTOTEXT),
+        "pdftoppm": bool(p.PDFTOPPM),
+        "soffice": bool(p.SOFFICE),
+        "tesseract": bool(p.TESSERACT),
+        "languages": langs,
+        **{k: bool(find_spec(k)) for k in ("olefile", "pypdf", "PIL")},
+    }
+
+
+def write(path, text):
+    path.write_text(text, encoding=UTF, newline="\n")
+
+
+def inventory(root):
+    result = {}
+    for file in root.rglob("*"):
+        if linked(file):
+            raise ValueError("Links in output are not supported")
+        if file.is_file() and file != root / STATE:
+            result[file.relative_to(root).as_posix()] = p.sha256_of(file)
+    return result
+
+
+def load(out, src=None, create=False):
+    if create and (not out.exists() or not any(out.iterdir())):
+        return {}, {}
+    state = out / STATE
+    if not state.is_file() or linked(state):
+        raise ValueError("Choose an empty output folder or a corpus created by this tool")
+    meta = json.loads(state.read_text(encoding=UTF))
+    if meta.get("format") != 1 or (src and meta["root_id"] != digest(str(src))):
+        raise ValueError("Source root or format mismatch. Choose a new output folder")
+    actual = inventory(out)
+    if actual != meta["outputs"]:
+        delta = sorted(
+            k
+            for k in actual.keys() | meta["outputs"].keys()
+            if actual.get(k) != meta["outputs"].get(k)
+        )
+        raise ValueError(
+            "Output changed. Preserve edits and rebuild into an empty folder: " + dump(delta[:5])
+        )
+    rows = {}
+    for line in (out / MANIFEST).read_text(encoding=UTF).splitlines():
+        row = json.loads(line)
+        key = row["source"]
+        if key in rows or row["corpus_md"] != md_name(key) or row["corpus_md"] not in actual:
+            raise ValueError("Invalid manifest entry")
+        rows[key] = row
+    return meta, rows
+
+
+def md_name(key):
+    return "files/" + digest(key)[:32] + ".md"
+
+
+def extract(path, key, sha, duplicate, args, stage):
+    ext = path.suffix.lower()
+    row = dict(
+        source=key,
+        sha256=sha,
+        bytes=path.stat().st_size,
+        category=p.category_of(Path(key), ext),
+        corpus_md=md_name(key),
+    )
+
+    def save_image(image_id, data):
+        target = stage / "review" / (image_id + ".img")
+        try:
+            with target.open("xb") as f:
+                f.write(data)
+        except FileExistsError:
+            pass
+
+    opt = SimpleNamespace(
+        ocr=args.ocr,
+        langs=args.langs,
+        legacy_doc=args.legacy_doc,
+        transcripts=args.transcripts,
+        review=[],
+        errors=[],
+        transcribed=0,
+        save_image=save_image,
+    )
+    result = p.Result()
+    if duplicate:
+        row["duplicate_of"] = duplicate
+        result.parser, result.status = "sha256", "duplicate"
+        result.body = f"[Identical source]({Path(md_name(duplicate)).name}) · {dump(duplicate)}"
+    else:
+        try:
+            result = p.parse_file(path, Path(key), ext, row["bytes"], opt)
+        except ImportError as exc:
+            result.status, result.parser = "unsupported", "dependency"
+            result.warnings = [f"Missing {exc}"]
+        except Exception as exc:
+            result.status, result.parser = "failed", "extractor"
+            result.warnings = [type(exc).__name__]
+        if p.sha256_of(path) != sha:
+            raise ValueError("Source changed during extraction. Retry the build")
+    if opt.errors and result.status != "failed":
+        result.status = "partial"
+    elif opt.review and result.status.startswith("ok"):
+        result.status = "needs_review"
+    row.update(
+        parser=result.parser,
+        status=result.status,
+        warnings=result.warnings + opt.errors,
+        **result.meta,
+    )
+    if opt.transcribed:
+        row["transcripts"] = opt.transcribed
+    front = "\n".join(f"{k}: {dump(v)}" for k, v in row.items())
+    write(
+        stage / row["corpus_md"],
+        f"---\n{front}\n---\n\n# {dump(key)}\n\n{result.body}\n",
+    )
+    if opt.review:
+        row["review"] = opt.review
+    return row
+
+
+def reports(stage, rows, skipped):
+    write(stage / MANIFEST, "".join(dump(r) + "\n" for r in rows))
+    counts = Counter(r["status"] for r in rows)
+    lines = [
+        "# Coverage",
+        "",
+        f"Included files: {len(rows)}",
+        f"Skipped files or directory roots: {skipped}",
+        "",
+        "Counts measure processing status. Check the source for extraction accuracy.",
+        "",
+    ]
+    lines += [f"- {k}: {v}" for k, v in sorted(counts.items())]
+    lines += ["", "## Inspect", ""]
+    index = ["# Sources", ""]
+    queue = {}
+    for row in rows:
+        item = f"- [{row['status']}]({row['corpus_md']}) {dump(row['source'])}"
+        index.append(item)
+        if row["status"] in BAD or row["warnings"] or row.get("review"):
+            lines.append(item + " " + dump(row["warnings"]))
+        for entry in row.get("review", []):
+            sha = entry["img_sha"]
+            record = queue.setdefault(
+                sha,
+                dict(
+                    img_sha=sha,
+                    image="review/" + sha + ".img",
+                    confidence=entry["confidence"],
+                    ocr=entry["ocr"],
+                    occurrences=[],
+                ),
+            )
+            record["occurrences"].append(dict(source=row["source"], label=entry["label"]))
+    write(stage / "INDEX.md", "\n".join(index) + "\n")
+    write(stage / "COVERAGE.md", "\n".join(lines) + "\n")
+    write(stage / "review_queue.jsonl", "".join(dump(v) + "\n" for v in queue.values()))
+    write(stage / ".gitignore", "*\n")
+    return dict(
+        files=len(rows),
+        skipped=skipped,
+        statuses=dict(counts),
+        review_images=len(queue),
+    )
+
+
+def build(args, src, out, meta, old):
+    env = tools()
+    args.langs = args.langs or ("kor+eng" if {"kor", "eng"} <= set(env["languages"]) else "eng")
+    if args.ocr and not set(args.langs.split("+")) <= set(env["languages"]):
+        raise ValueError("OCR language unavailable. Check doctor and --langs")
+    trans = {}
+    if args.transcripts:
+        if not args.ocr or not args.transcripts.is_dir():
+            raise ValueError("--transcripts requires --ocr and an existing directory")
+        trans = {
+            f.name: p.sha256_of(f)
+            for f in args.transcripts.glob("*.md")
+            if not linked(f) and re.fullmatch(r"[a-f0-9]{64}\.md", f.name)
+        }
+    config = dict(
+        ocr=args.ocr,
+        langs=args.langs,
+        legacy_doc=args.legacy_doc,
+        env=env,
+        transcripts=trans,
+        code=[p.sha256_of(Path(f)) for f in (__file__, p.__file__)],
+    )
+    files, skipped = scan(src, args.exclude, args.include_sqlite)
+
+    # Prefer searchable first-party content as the canonical copy.
+    def priority(key):
+        rel = Path(key)
+        category = p.category_of(rel, rel.suffix.lower())
+        return (category in {"third_party", "build_or_binary"}, key)
+
+    files = {k: files[k] for k in sorted(files, key=priority)}
+    first = {}
+    jobs = []
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for key, sha in zip(files, pool.map(p.sha256_of, files.values())):
+            jobs.append((key, sha, first.get(sha)))
+            first.setdefault(sha, key)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".corpus-") as temp:
+        stage = Path(temp)
+        for subdir in ("files", "review"):
+            (stage / subdir).mkdir()
+
+        def process(job):
+            key, sha, dup = job
+            prev = old.get(key)
+            if (
+                not args.force
+                and config == meta.get("config")
+                and prev
+                and prev["sha256"] == sha
+                and prev.get("duplicate_of") == dup
+                and prev["status"] not in {"failed", "unsupported"}
+            ):
+                shutil.copy2(out / prev["corpus_md"], stage / prev["corpus_md"])
+                return prev, True
+            return extract(files[key], key, sha, dup, args, stage), False
+
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            results = list(pool.map(process, jobs))
+        rows = [row for row, _ in results]
+        for row in rows:
+            for item in row.get("review", []):
+                rel = "review/" + item["img_sha"] + ".img"
+                if not (stage / rel).exists():
+                    shutil.copy2(out / rel, stage / rel)
+                if p.sha256_of(stage / rel) != item["img_sha"]:
+                    raise ValueError("Review image mismatch")
+        summary = reports(stage, rows, skipped)
+        outputs = inventory(stage)
+        state = dict(
+            format=1,
+            root_id=digest(str(src)),
+            include_sqlite=args.include_sqlite,
+            config=config,
+            exclude=args.exclude,
+            outputs=outputs,
+        )
+        write(stage / STATE, dump(state) + "\n")
+        previous = meta.get("outputs", {})
+        if out.exists() and inventory(out) != previous:
+            raise ValueError("Output changed during build")
+        out.mkdir(exist_ok=True)
+        for name in outputs:
+            if previous.get(name) != outputs[name]:
+                (out / name).parent.mkdir(exist_ok=True)
+                (stage / name).replace(out / name)
+        for name in previous.keys() - outputs.keys():
+            (out / name).unlink()
+        (stage / STATE).replace(out / STATE)
+        summary.update(
+            reused=sum(hit for _, hit in results),
+            removed=len(old.keys() - files.keys()),
+        )
+        print(dump(summary))
+        return int(any(row["status"] in {"failed", "unsupported"} for row in rows))
+
+
+def verify(src, meta, rows):
+    files, skipped = scan(src, meta["exclude"], meta["include_sqlite"])
+    changed = [k for k in files.keys() & rows.keys() if p.sha256_of(files[k]) != rows[k]["sha256"]]
+    added, removed = files.keys() - rows.keys(), rows.keys() - files.keys()
+    print(
+        dump(
+            dict(
+                files=len(files),
+                skipped=skipped,
+                added=sorted(added),
+                removed=sorted(removed),
+                changed=sorted(changed),
+                outputs="intact",
+            )
+        )
+    )
+    return int(bool(added or removed or changed))
+
+
+def search(args, out, rows):
+    count = 0
+    for key, row in rows.items():
+        status = row["status"]
+        if status in {"failed", "binary", "metadata_only", "duplicate", "unsupported"}:
+            continue
+        if not args.all and (
+            status in BAD or row["category"] in {"third_party", "build_or_binary"}
+        ):
+            continue
+        body = (out / row["corpus_md"]).read_text(encoding=UTF).split("\n---\n", 1)[1]
+        location = None
+        evidence = "extracted"
+        for number, line in enumerate(body.splitlines(), 1):
+            if number <= 3:
+                continue
+            match = (
+                re.match(r"<!-- (page|slide) (\d+)\b", line)
+                if row["category"] == "document"
+                else None
+            )
+            if match:
+                location = " ".join(match.groups())
+                continue
+            if line.startswith("<!-- ocr:"):
+                evidence = (
+                    "uncertain_ocr"
+                    if line.endswith(("transcribed -->", "needs-review -->"))
+                    else "ocr"
+                )
+                continue
+            elif line.startswith("<!-- transcript:"):
+                evidence = "transcript"
+                continue
+            elif line.startswith(("<!-- /ocr", "<!-- /transcript")):
+                evidence = "extracted"
+                continue
+            if evidence == "uncertain_ocr" and not args.all:
+                continue
+            i = line.casefold().find(args.query.casefold())
+            if i != -1:
+                print(
+                    dump(
+                        dict(
+                            source=key,
+                            location=location,
+                            body_line=number,
+                            status=status,
+                            evidence=evidence,
+                            corpus_md=row["corpus_md"],
+                            snippet=line[max(0, i - 90) : i + len(args.query) + 120],
+                        )
+                    )
+                )
+                count += 1
+                if count >= args.limit:
+                    return 0
+    return 0
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    sub = cli.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor", help="List available optional tools and OCR languages")
+    make = sub.add_parser("build", help="Create or refresh a managed corpus")
+    check = sub.add_parser("verify", help="Compare the source and output hashes")
+    find = sub.add_parser("search", help="Literal case-insensitive search returning JSON Lines")
+    for cmd in (make, check, find):
+        cmd.add_argument("--out", type=Path, required=True)
+    for cmd in (make, check):
+        cmd.add_argument("--src", type=Path, required=True)
+    make.add_argument(
+        "--exclude",
+        action="append",
+        help="Additional glob, repeatable. Appended to saved exclusions",
+    )
+    make.add_argument("--reset-excludes", action="store_true", help="Forget saved CLI exclusions")
+    make.add_argument(
+        "--preview", action="store_true", help="List included paths without extracting or writing"
+    )
+    make.add_argument("--ocr", action="store_true")
+    make.add_argument(
+        "--include-sqlite", action="store_true", help="Include offline SQLite schema and counts"
+    )
+    make.add_argument("--langs", help="Tesseract languages, e.g. kor+eng")
+    make.add_argument(
+        "--transcripts",
+        type=Path,
+        help="Reviewed Markdown files named by image SHA-256",
+    )
+    make.add_argument("--legacy-doc", action="store_true", help="Allow local LibreOffice for .doc")
+    make.add_argument("--workers", type=int, default=4)
+    make.add_argument("--force", action="store_true", help="Reparse all included sources")
+    find.add_argument("query")
+    find.add_argument(
+        "--all",
+        action="store_true",
+        help="Include review, partial and third-party text",
+    )
+    find.add_argument("--limit", type=int, default=20)
+    args = cli.parse_args(argv)
+    if args.command == "doctor":
+        print(dump(tools()))
+        return 0
+    out = args.out.resolve()
+    if args.command == "search":
+        if args.limit < 1 or not args.query.strip():
+            cli.error("Provide a non-empty query and positive limit")
+        return search(args, out, load(out)[1])
+    src = args.src.resolve()
+    if not src.is_dir() or src.is_relative_to(out) or out.is_relative_to(src):
+        cli.error("Use an existing source directory and separate, non-overlapping output")
+    if args.command == "verify":
+        return verify(src, *load(out, src))
+    if not 1 <= args.workers <= 64:
+        cli.error("Use 1 to 64 workers")
+    if args.transcripts:
+        tr = args.transcripts.resolve()
+        if any(tr.is_relative_to(d) or d.is_relative_to(tr) for d in (src, out)):
+            cli.error("Keep transcripts separate from source and output")
+    meta, rows = load(out, src, create=True)
+    saved = [] if args.reset_excludes else meta.get("exclude", [])
+    args.exclude = list(dict.fromkeys(saved + (args.exclude or [])))
+    if args.preview:
+        files, skipped = scan(src, args.exclude, args.include_sqlite)
+        print(dump({"included": list(files), "skipped": skipped}))
+        return 0
+    return build(args, src, out, meta, rows)
+
+
+def cli_entry():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding=UTF)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError) as exc:
+        sys.exit(f"corpus: {exc}")
+
+
+if __name__ == "__main__":
+    cli_entry()

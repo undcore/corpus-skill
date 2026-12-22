@@ -1,0 +1,74 @@
+# Corpus Skill
+
+[English](README.md) · [에이전트 지침](SKILL.md)
+
+여러 형식의 문서가 섞인 폴더를 검색하고 인용할 수 있는 Markdown 자료 모음으로 만듭니다. 원본 경로와 해시, 변환 상태를 남기고 PDF 쪽 번호와 발표 슬라이드 위치를 표시합니다. 로컬에서 문자열을 검색하며 벡터 임베딩이나 외부 API를 사용하지 않습니다.
+
+## 설치와 사용
+
+Python 3.10 이상이 필요합니다. 프로젝트 루트에서 다음 명령으로 Codex 스킬을 설치합니다.
+
+```sh
+git clone https://github.com/undcore/corpus-skill.git .agents/skills/corpus-skill
+```
+
+Claude Code에서 사용하려면 설치 경로를 `.claude/skills/corpus-skill`로 바꿉니다. 독립 실행할 때는 원하는 폴더에 복제합니다.
+
+> $corpus-skill로 회의 자료에서 초안 폴더를 제외하고 색인을 만들어 줘. 일정이 확정된 근거를 원본 파일명과 슬라이드 번호로 알려 줘.
+
+터미널 명령으로 설치하려면 복제한 폴더에서 가상 환경을 활성화하고 `python -m pip install .`을 실행합니다. 문서 처리용 Python 패키지까지 설치하려면 `python -m pip install ".[documents]"`를 사용합니다. 이후 아래 명령의 `python scripts/corpus.py` 부분을 `corpus-skill`로 바꿔 실행할 수 있습니다.
+
+아래 명령은 복제한 폴더에서 실행합니다. 원본은 이미 존재하는 폴더로, 출력은 원본과 겹치지 않는 새 폴더로 지정합니다. 개인 자료의 출력 경로는 공유 저장소 밖에 두세요.
+
+```sh
+python scripts/corpus.py doctor
+python scripts/corpus.py build --src ../자료 --out ../색인 --exclude "초안" --preview
+python scripts/corpus.py build --src ../자료 --out ../색인 --exclude "초안"
+python scripts/corpus.py verify --src ../자료 --out ../색인
+python scripts/corpus.py search --out ../색인 "일정 확정" --limit 5
+```
+
+## 형식별 준비
+
+텍스트, 소스 코드, HWPX, PPTX, PPTM과 압축 파일 목록에는 Python만 필요합니다. 텍스트는 UTF-8, BOM이 있는 UTF-16, CP949를 인식합니다. 아래 패키지 중 필요한 것만 설치해도 됩니다.
+
+```sh
+python -m pip install olefile pypdf pypandoc-binary Pillow
+```
+
+| 형식 | 필요한 도구와 한계 |
+| --- | --- |
+| HWP 5 | olefile로 본문 문단을 읽습니다. 보호 문서는 미리보기만 남을 수 있고 내장 개체는 처리하지 않습니다. |
+| PDF | Poppler의 pdftotext 또는 pypdf로 쪽별 본문을 추출합니다. 스캔본 OCR에는 pdftoppm이 필요합니다. |
+| DOCX, XLSX, HTML | Pandoc을 사용합니다. XLSX 입력을 지원하는 버전을 사용하세요. |
+| 구형 DOC | 신뢰할 수 있는 파일에 한해 LibreOffice와 Pandoc을 설치하고 `--legacy-doc`을 지정합니다. |
+| 이미지 | Tesseract와 언어 데이터를 설치합니다. Pillow가 있으면 투명 배경과 회전도 처리합니다. |
+| SQLite | 기본 제외합니다. 닫힌 DB 사본에 `--include-sqlite`를 사용하면 스키마와 행 수만 기록합니다. |
+
+외부 실행 파일은 PATH에 등록한 뒤 `doctor`로 확인합니다. 별도 언어 데이터 폴더는 `CORPUS_TESSDATA`로 지정합니다.
+
+## 제외 규칙과 개인정보
+
+색인에는 원문, 파일명, 검토용 이미지가 남습니다. 숨김 파일, 링크, 일부 인증 정보 파일명과 DB 등은 기본으로 제외합니다. 보통 이름의 문서 본문이나 압축 파일 내부의 개인정보는 자동으로 가려지지 않습니다. 신뢰할 수 있는 자료만 사용하고 미리보기로 포함 범위를 확인하세요.
+
+원본 폴더의 `.corpusignore`에 한 줄에 하나씩 제외 패턴을 적습니다. 대소문자는 구분하지 않습니다. 이름만 쓰면 모든 하위 폴더에 적용됩니다. 중간에 슬래시가 있으면 원본 기준 상대 경로 전체에 적용되며 별표는 폴더 경계를 넘을 수 있습니다.
+
+```text
+초안/
+*연락처*
+회의/비공개/*
+```
+
+`--exclude`는 여러 번 지정할 수 있고, 빌드 때 저장된 규칙에 새 규칙이 추가됩니다. 기존 명령행 규칙은 `--reset-excludes`로 초기화합니다. `--preview`는 규칙을 저장하지 않습니다.
+
+## 검증과 갱신
+
+같은 옵션으로 다시 빌드하면 모든 원본의 해시를 확인하고 조건이 같은 추출 결과를 재사용합니다. 삭제·이동·제외된 원본의 이전 결과도 정리합니다. 결과 폴더를 직접 수정하면 갱신이 중단됩니다. 수정본은 보존하고 새 폴더에 다시 구축하세요. 외부 변환기 업데이트 후에는 `--force`로 다시 추출할 수 있습니다.
+
+- `INDEX.md`에서 원문별 Markdown을 열고 `MANIFEST.jsonl`에서 원본 경로와 처리 상태를 대조합니다.
+- `verify`는 파일 목록과 해시가 일치하는지 검사합니다. 추출 정확도는 원문과 비교해야 합니다. 실패 및 미지원 파일이 있으면 빌드 종료 코드는 1입니다. 종료 코드가 0이어도 `COVERAGE.md`의 부분 추출과 검토 항목을 확인합니다.
+- 한영 OCR은 `--ocr --langs kor+eng`로 실행합니다. 평균 신뢰도 60 미만이거나 결과가 비면 `review_queue.jsonl`에 기록합니다. 검토 폴더의 `.img`에는 이미지 원본 바이트 또는 PDF 쪽을 이미지로 변환한 결과가 들어 있습니다.
+- 검토한 전사는 별도 폴더에 `<img_sha>.md`로 저장합니다. 작성 주체와 판독 불가 부분을 표시하고, 같은 OCR 옵션에 `--transcripts ../전사`를 추가해 다시 빌드합니다. 기존 OCR과 전사는 구분됩니다.
+- 검색 결과의 `source`와 `location`을 확인해 인용합니다. 검토 대상 및 외부 라이브러리도 찾으려면 `--all`을 붙입니다. 대용량 자료의 표본과 압축 목록만으로 수치나 내용을 단정하지 마세요.
+
+테스트는 `python -m unittest discover -s tests -v`로 실행합니다. 합성 자료만 사용하며 OCR 검토 흐름은 모의 결과로 검사합니다.

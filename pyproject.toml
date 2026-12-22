@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["corpus_skill"]
+package-dir = {corpus_skill = "scripts"}
+
+[project]
+name = "corpus-skill"
+version = "0.1.0"
+description = "Build and verify a local Markdown corpus with traceable sources"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+corpus-skill = "corpus_skill.corpus:cli_entry"
+
+[project.optional-dependencies]
+documents = ["olefile>=0.47", "pypdf>=5", "pypandoc-binary>=1.15", "Pillow>=10"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

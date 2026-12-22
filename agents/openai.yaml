@@ -1,0 +1,4 @@
+interface:
+  display_name: "Corpus Skill"
+  short_description: "Build and search a verifiable local document corpus"
+  default_prompt: "Use $corpus-skill to index this folder and check source coverage."
