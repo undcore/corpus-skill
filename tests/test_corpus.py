@@ -257,7 +257,7 @@ class CorpusTests(unittest.TestCase):
             self.skipTest("Requires Pillow and Korean/English Tesseract data")
         from PIL import Image, ImageDraw, ImageFont
 
-        for name in ("malgun.ttf", "NotoSansCJK-Regular.ttc", "NanumGothic.ttf"):
+        for name in ("malgun.ttf", "NanumGothic.ttf", "NotoSansCJK-Regular.ttc"):
             try:
                 font = ImageFont.truetype(name, 60)
                 break
@@ -271,15 +271,23 @@ class CorpusTests(unittest.TestCase):
             draw.text((110, 60 + i * 120), line, font=font, fill="black")
         return scan
 
+    def ocr_hit(self, query):
+        hits = self.call("search", query)
+        row = next(iter(self.rows().values()))
+        self.assertTrue(hits, (query, (self.out / row["corpus_md"]).read_text(encoding="utf8")))
+        self.assertEqual(hits[0]["evidence"], "ocr")
+        return hits[0]
+
     def test_real_ocr_image(self):
         image = self.make_scan()
-        image.save(self.src / "한영 스캔.png")
+        # Match PDF raster resolution instead of relying on Tesseract's DPI estimate.
+        image.save(self.src / "한영 스캔.png", dpi=(300, 300))
         self.call("build", "--ocr", "--langs", "kor+eng")
         row = self.rows()["한영 스캔.png"]
         self.assertEqual(row["status"], "ok_with_ocr", row)
         self.assertGreaterEqual(row["ocr_mean_conf"], 60)
         for query in ("서울", "ARCHIVE", "7824"):
-            self.assertEqual(self.call("search", query)[0]["evidence"], "ocr")
+            self.ocr_hit(query)
         self.call("verify")
 
     def test_ocr_with_models_only(self):
@@ -291,11 +299,11 @@ class CorpusTests(unittest.TestCase):
         data.mkdir()
         for lang in ("kor", "eng"):
             shutil.copyfile(models / f"{lang}.traineddata", data / f"{lang}.traineddata")
-        image.save(self.src / "sample.png")
+        image.save(self.src / "sample.png", dpi=(300, 300))
         with patch.object(p, "TESS_ARGS", ["--tessdata-dir", str(data)]):
             self.call("build", "--ocr", "--langs", "kor+eng")
         self.assertGreaterEqual(self.rows()["sample.png"]["ocr_mean_conf"], 60)
-        self.assertEqual(self.call("search", "서울")[0]["evidence"], "ocr")
+        self.ocr_hit("서울")
 
     def test_blank_image_review(self):
         if not c.find_spec("PIL") or "eng" not in c.tools()["languages"]:
@@ -313,8 +321,7 @@ class CorpusTests(unittest.TestCase):
         image.save(self.src / "스캔.pdf", resolution=300)
         self.call("build", "--ocr", "--langs", "kor+eng")
         for query in ("서울", "7824"):
-            hit = self.call("search", query)[0]
-            self.assertEqual((hit["location"], hit["evidence"]), ("page 1", "ocr"))
+            self.assertEqual(self.ocr_hit(query)["location"], "page 1")
         self.call("verify")
 
     @unittest.skipUnless(p.PANDOC, "Pandoc optional")
