@@ -259,7 +259,7 @@ class CorpusTests(unittest.TestCase):
 
         for name in ("malgun.ttf", "NanumGothic.ttf", "NotoSansCJK-Regular.ttc"):
             try:
-                font = ImageFont.truetype(name, 60)
+                font = ImageFont.truetype(name, 56)
                 break
             except OSError:
                 continue
