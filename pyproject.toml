@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
@@ -8,10 +8,17 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.1.1"
+version = "0.1.2"
 description = "Build and verify a local Markdown corpus with traceable sources"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/undcore/corpus-skill"
+Issues = "https://github.com/undcore/corpus-skill/issues"
 
 [project.scripts]
 corpus-skill = "corpus_skill.corpus:cli_entry"

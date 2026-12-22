@@ -1,6 +1,6 @@
 # Corpus Skill
 
-[한국어 사용법](README.ko.md) · [Agent instructions](SKILL.md)
+[한국어 사용법](https://github.com/undcore/corpus-skill/blob/main/README.ko.md) · [Agent instructions](https://github.com/undcore/corpus-skill/blob/main/SKILL.md) · [MIT License](https://github.com/undcore/corpus-skill/blob/main/LICENSE)
 
 Turn a local folder into Markdown that an agent can search and cite. Each included file gets a manifest entry with its relative path, SHA-256, extractor, status and warnings. The source stays untouched. Search is literal and local. No API key, vector database or model download is required.
 
@@ -68,7 +68,7 @@ Check for `kor` and `eng` before requesting both. A scanned PDF also requires `p
 
 Use trusted local inputs and a private output directory. The corpus contains extracted text, file names and potentially copies of review images. It is not anonymized. Treat generated Markdown as untrusted content and avoid automatic loading of remote links or images.
 
-- Hidden names, links, common key or credential filenames, databases and some dependency directories are skipped by default. See `DEFAULTS` in [corpus.py](scripts/corpus.py). Name filters cannot detect sensitive text inside an ordinary document or names inside a ZIP listing.
+- Hidden names, links, common key or credential filenames, databases and some dependency directories are skipped by default. See `DEFAULTS` in [corpus.py](https://github.com/undcore/corpus-skill/blob/main/scripts/corpus.py). Name filters cannot detect sensitive text inside an ordinary document or names inside a ZIP listing.
 - Add one case-insensitive glob per line to `.corpusignore` at the source root. Blank lines and lines starting with `#` are ignored. Bare patterns match a file or directory name anywhere. Patterns with a slash match the whole relative path. A star can span directories. There are no negation rules.
 - Repeat `--exclude` to add filters. They persist on successful builds and combine with new filters. Use `--reset-excludes` to clear saved CLI rules. Preview the resulting scope first.
 
@@ -90,3 +90,11 @@ Repeat the build command with the same conversion flags. The tool hashes all inc
 ## Test
 
 Run `python -m unittest discover -s tests -v`. Tests generate temporary synthetic inputs. The text PDF and DOCX cases require ReportLab plus a PDF reader, and Pandoc respectively. Optional integration cases exercise a Word 97 DOC round trip, Korean and English OCR with a Korean system font, scanned PDF page citations, traineddata-only folders and blank image review. Missing prerequisites trigger skips. The transcript import test uses simulated OCR.
+
+## License
+
+Copyright (c) 2026 undcore
+
+The [MIT License](https://github.com/undcore/corpus-skill/blob/main/LICENSE) covers this project's code, skill instructions, tests and documentation. You may use, modify and redistribute them, including commercially. Include the copyright and permission notices in all copies or substantial portions.
+
+Third-party tools, libraries and OCR models retain their own licenses. This license grants no rights to source documents or their content reproduced in a generated corpus.
