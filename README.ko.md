@@ -81,6 +81,12 @@ python scripts/corpus.py doctor
 
 테스트는 `python -m unittest discover -s tests -v`로 실행합니다. 합성 자료로 구형 DOC 왕복 변환, 한영 이미지와 스캔 PDF의 OCR, 언어 데이터만 있는 폴더에서의 신뢰도 계산, 빈 이미지 검토 분류를 검사합니다. 필요한 프로그램이나 한글 글꼴이 없으면 관련 테스트를 건너뜁니다. 전사 가져오기에는 모의 OCR 결과를 사용합니다.
 
+## 릴리스
+
+[최신 릴리스](https://github.com/undcore/corpus-skill/releases/latest)에서 스킬 ZIP, Python 휠, 소스 배포본과 SHA-256 체크섬을 받을 수 있습니다.
+
+브랜치에 코드를 푸시하거나 PR을 열면 Linux, Windows, macOS에서 자동으로 테스트합니다. Linux에서는 OCR과 구형 DOC 변환도 검사합니다. 배포할 때는 `pyproject.toml`의 버전을 올리고 CI가 통과한 커밋에 같은 버전의 `vX.Y.Z` 태그를 푸시합니다. 태그에서도 CI를 다시 실행하며 패키지와 압축을 푼 스킬을 검증한 후 GitHub Releases에 공개합니다. 공개 작업에만 저장소 쓰기 권한을 부여합니다.
+
 ## 라이선스
 
 Copyright (c) 2026 undcore

@@ -91,6 +91,12 @@ Repeat the build command with the same conversion flags. The tool hashes all inc
 
 Run `python -m unittest discover -s tests -v`. Tests generate temporary synthetic inputs. The text PDF and DOCX cases require ReportLab plus a PDF reader, and Pandoc respectively. Optional integration cases exercise a Word 97 DOC round trip, Korean and English OCR with a Korean system font, scanned PDF page citations, traineddata-only folders and blank image review. Missing prerequisites trigger skips. The transcript import test uses simulated OCR.
 
+## Releases
+
+[Download the latest release](https://github.com/undcore/corpus-skill/releases/latest) for the skill ZIP, Python wheel, source distribution and SHA-256 checksums.
+
+CI runs on branch pushes and pull requests. It tests Linux, Windows and macOS, with OCR and legacy DOC integration on Linux. To publish, update the version in `pyproject.toml`, wait for CI, then push a matching `vX.Y.Z` tag. The tag workflow reruns CI and publishes only after checking the packages and the extracted ZIP. Only the publishing job has write permission. This workflow publishes to GitHub Releases only.
+
 ## License
 
 Copyright (c) 2026 undcore
