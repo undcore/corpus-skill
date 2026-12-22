@@ -52,7 +52,17 @@ Install optional Python dependencies in the interpreter that runs the skill. Ski
 python -m pip install olefile pypdf pypandoc-binary Pillow
 ```
 
-The Pandoc wheel is optional when `pandoc` is on PATH. For OCR, install Tesseract with the requested language data and Poppler for scanned PDFs. Put the executables on PATH and recheck `doctor`. Set `CORPUS_TESSDATA` for a custom language data directory. No cloud transcription service is called.
+The Pandoc wheel is optional when `pandoc` is on PATH. For OCR, install Tesseract with the requested language data and Poppler for scanned PDFs. Set `CORPUS_TESSDATA` for a custom language data directory. No cloud transcription service is called.
+
+On Windows, the tool checks PATH first and then the standard Program Files locations for Tesseract and LibreOffice. You do not need to add the entire LibreOffice program directory to PATH. It can contain another Python interpreter. For example, install with WinGet and check which languages are available.
+
+```powershell
+winget install --id tesseract-ocr.tesseract --exact --source winget
+winget install --id TheDocumentFoundation.LibreOffice --exact --source winget
+python scripts/corpus.py doctor
+```
+
+Check for `kor` and `eng` before requesting both. A scanned PDF also requires `pdftoppm` on PATH and either `pdftotext` or `pypdf`. Legacy DOC conversion needs Pandoc and permission to launch headless LibreOffice with a temporary profile. If the host blocks it, inspect the reported exit code and use an authorized local environment.
 
 ## Privacy and exclusions
 
@@ -79,4 +89,4 @@ Repeat the build command with the same conversion flags. The tool hashes all inc
 
 ## Test
 
-Run `python -m unittest discover -s tests -v`. Tests create temporary synthetic inputs. PDF and DOCX integration tests require ReportLab plus a PDF reader, and Pandoc respectively. The review workflow uses simulated OCR.
+Run `python -m unittest discover -s tests -v`. Tests generate temporary synthetic inputs. The text PDF and DOCX cases require ReportLab plus a PDF reader, and Pandoc respectively. Optional integration cases exercise a Word 97 DOC round trip, Korean and English OCR with a Korean system font, scanned PDF page citations, traineddata-only folders and blank image review. Missing prerequisites trigger skips. The transcript import test uses simulated OCR.

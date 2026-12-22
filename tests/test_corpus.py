@@ -3,6 +3,8 @@
 import gzip
 import io
 import json
+import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -194,6 +196,126 @@ class CorpusTests(unittest.TestCase):
         except OSError:
             self.skipTest("symlink privilege unavailable")
         self.assertEqual(self.call()[0]["files"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows discovery")
+    def test_program_files_fallback(self):
+        binary = self.root / "Example" / "tool.exe"
+        binary.parent.mkdir()
+        binary.touch()
+        with patch.dict(os.environ, {"ProgramW6432": str(self.root)}):
+            with patch.object(p.shutil, "which", return_value=None):
+                self.assertEqual(p.find_tool(("tool",), ("Example/tool.exe",)), str(binary))
+            with patch.object(p.shutil, "which", return_value="preferred"):
+                self.assertEqual(p.find_tool(("tool",), ("Example/tool.exe",)), "preferred")
+
+    @unittest.skipUnless(p.PANDOC and p.SOFFICE, "LibreOffice and Pandoc optional")
+    def test_legacy_doc_round_trip(self):
+        source = self.root / "회의록 원본.docx"
+        code, _, err = p.run(
+            [p.PANDOC, "-f", "markdown", "-t", "docx", "-o", str(source)],
+            input_bytes="회의 결과 승인 2026\n\nArchive record 7824".encode(),
+        )
+        self.assertEqual(code, 0, err)
+        code, _, err = p.run(
+            [
+                p.SOFFICE,
+                "-env:UserInstallation=" + (self.root / "profile").as_uri(),
+                "--headless",
+                "--convert-to",
+                "doc:MS Word 97",
+                "--outdir",
+                str(self.src),
+                str(source),
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        doc = self.src / source.with_suffix(".doc").name
+        self.assertEqual(doc.read_bytes()[:8], bytes.fromhex("d0cf11e0a1b11ae1"))
+        self.assertEqual(self.call(code=1)[0]["statuses"], {"unsupported": 1})
+        self.call("build", "--legacy-doc")
+        for phrase in ("회의 결과 승인", "Archive record 7824"):
+            self.assertEqual(self.call("search", phrase)[0]["source"], doc.name)
+        self.assertEqual(self.call("build", "--legacy-doc")[0]["reused"], 1)
+        self.call("verify")
+
+    def test_conversion_failure_report(self):
+        (self.src / "fake.doc").write_bytes(b"fixture")
+        with (
+            patch.object(p, "SOFFICE", "soffice"),
+            patch.object(p, "PANDOC", "pandoc"),
+            patch.object(p, "TESSERACT", None),
+            patch.object(p, "run", return_value=(42, b"", "sensitive path")),
+        ):
+            self.call("build", "--legacy-doc", code=1)
+        row = self.rows()["fake.doc"]
+        self.assertEqual((row["parser"], row["status"]), ("LibreOffice", "failed"))
+        self.assertIn("exit 42", row["warnings"][0])
+        self.assertNotIn("sensitive path", row["warnings"][0])
+
+    def make_scan(self):
+        if not c.find_spec("PIL") or not {"kor", "eng"} <= set(c.tools()["languages"]):
+            self.skipTest("Requires Pillow and Korean/English Tesseract data")
+        from PIL import Image, ImageDraw, ImageFont
+
+        for name in ("malgun.ttf", "NotoSansCJK-Regular.ttc", "NanumGothic.ttf"):
+            try:
+                font = ImageFont.truetype(name, 60)
+                break
+            except OSError:
+                continue
+        else:
+            self.skipTest("Korean font unavailable")
+        scan = Image.new("RGB", (1600, 480), "white")
+        draw = ImageDraw.Draw(scan)
+        for i, line in enumerate(("회의 결과 보고서", "서울 연구 자료", "ARCHIVE 7824")):
+            draw.text((110, 60 + i * 120), line, font=font, fill="black")
+        return scan
+
+    def test_real_ocr_image(self):
+        image = self.make_scan()
+        image.save(self.src / "한영 스캔.png")
+        self.call("build", "--ocr", "--langs", "kor+eng")
+        row = self.rows()["한영 스캔.png"]
+        self.assertEqual(row["status"], "ok_with_ocr", row)
+        self.assertGreaterEqual(row["ocr_mean_conf"], 60)
+        for query in ("서울", "ARCHIVE", "7824"):
+            self.assertEqual(self.call("search", query)[0]["evidence"], "ocr")
+        self.call("verify")
+
+    def test_ocr_with_models_only(self):
+        image = self.make_scan()
+        models = Path(p.TESSDATA) if p.TESSDATA else Path(p.TESSERACT).parent / "tessdata"
+        if not all((models / f"{lang}.traineddata").is_file() for lang in ("kor", "eng")):
+            self.skipTest("Set CORPUS_TESSDATA to test with isolated language data")
+        data = self.root / "models"
+        data.mkdir()
+        for lang in ("kor", "eng"):
+            shutil.copyfile(models / f"{lang}.traineddata", data / f"{lang}.traineddata")
+        image.save(self.src / "sample.png")
+        with patch.object(p, "TESS_ARGS", ["--tessdata-dir", str(data)]):
+            self.call("build", "--ocr", "--langs", "kor+eng")
+        self.assertGreaterEqual(self.rows()["sample.png"]["ocr_mean_conf"], 60)
+        self.assertEqual(self.call("search", "서울")[0]["evidence"], "ocr")
+
+    def test_blank_image_review(self):
+        if not c.find_spec("PIL") or "eng" not in c.tools()["languages"]:
+            self.skipTest("Requires Pillow and Tesseract English")
+        from PIL import Image
+
+        Image.new("RGB", (800, 300), "white").save(self.src / "blank.png")
+        self.assertEqual(self.call("build", "--ocr", "--langs", "eng")[0]["review_images"], 1)
+        self.assertEqual(self.rows()["blank.png"]["status"], "needs_review")
+        self.call("verify")
+
+    @unittest.skipUnless(p.PDFTOPPM and (p.PDFTOTEXT or c.find_spec("pypdf")), "PDF OCR optional")
+    def test_real_scanned_pdf(self):
+        image = self.make_scan()
+        image.save(self.src / "스캔.pdf", resolution=300)
+        self.call("build", "--ocr", "--langs", "kor+eng")
+        for query in ("서울", "7824"):
+            hit = self.call("search", query)[0]
+            self.assertEqual((hit["location"], hit["evidence"]), ("page 1", "ocr"))
+        self.call("verify")
 
     @unittest.skipUnless(p.PANDOC, "Pandoc optional")
     def test_docx(self):

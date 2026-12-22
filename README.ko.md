@@ -45,7 +45,15 @@ python -m pip install olefile pypdf pypandoc-binary Pillow
 | 이미지 | Tesseract와 언어 데이터를 설치합니다. Pillow가 있으면 투명 배경과 회전도 처리합니다. |
 | SQLite | 기본 제외합니다. 닫힌 DB 사본에 `--include-sqlite`를 사용하면 스키마와 행 수만 기록합니다. |
 
-외부 실행 파일은 PATH에 등록한 뒤 `doctor`로 확인합니다. 별도 언어 데이터 폴더는 `CORPUS_TESSDATA`로 지정합니다.
+Windows에서는 PATH에서 먼저 찾은 다음 Program Files의 기본 설치 경로에서 Tesseract와 LibreOffice를 찾습니다. LibreOffice 폴더에는 별도의 Python이 들어 있을 수 있으므로 해당 폴더 전체를 PATH에 추가할 필요가 없습니다.
+
+```powershell
+winget install --id tesseract-ocr.tesseract --exact --source winget
+winget install --id TheDocumentFoundation.LibreOffice --exact --source winget
+python scripts/corpus.py doctor
+```
+
+한영 OCR을 사용하려면 `languages`에 `kor`와 `eng`이 모두 있는지 확인합니다. 별도 언어 데이터 폴더는 `CORPUS_TESSDATA`로 지정합니다. 스캔 PDF는 PATH에서 `pdftoppm`을 찾을 수 있어야 하며, `pdftotext` 또는 `pypdf`도 필요합니다. 구형 DOC는 임시 프로필로 LibreOffice를 실행할 수 있는 환경에서 변환합니다. 실패 시 처리 기록의 종료 코드를 확인하세요.
 
 ## 제외 규칙과 개인정보
 
@@ -71,4 +79,4 @@ python -m pip install olefile pypdf pypandoc-binary Pillow
 - 검토한 전사는 별도 폴더에 `<img_sha>.md`로 저장합니다. 작성 주체와 판독 불가 부분을 표시하고, 같은 OCR 옵션에 `--transcripts ../전사`를 추가해 다시 빌드합니다. 기존 OCR과 전사는 구분됩니다.
 - 검색 결과의 `source`와 `location`을 확인해 인용합니다. 검토 대상 및 외부 라이브러리도 찾으려면 `--all`을 붙입니다. 대용량 자료의 표본과 압축 목록만으로 수치나 내용을 단정하지 마세요.
 
-테스트는 `python -m unittest discover -s tests -v`로 실행합니다. 합성 자료만 사용하며 OCR 검토 흐름은 모의 결과로 검사합니다.
+테스트는 `python -m unittest discover -s tests -v`로 실행합니다. 합성 자료로 구형 DOC 왕복 변환, 한영 이미지와 스캔 PDF의 OCR, 언어 데이터만 있는 폴더에서의 신뢰도 계산, 빈 이미지 검토 분류를 검사합니다. 필요한 프로그램이나 한글 글꼴이 없으면 관련 테스트를 건너뜁니다. 전사 가져오기에는 모의 OCR 결과를 사용합니다.

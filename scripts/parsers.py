@@ -16,6 +16,25 @@ from contextlib import closing
 from importlib.util import find_spec
 from pathlib import Path
 
+
+def find_tool(names, windows_files):
+    """Prefer PATH, then standard Windows installs without editing PATH."""
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    if os.name == "nt":
+        for env in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+            root = os.environ.get(env)
+            if not root:
+                continue
+            for relative in windows_files:
+                candidate = Path(root) / relative
+                if candidate.is_file():
+                    return str(candidate)
+    return None
+
+
 PANDOC = shutil.which("pandoc")
 if not PANDOC and find_spec("pypandoc"):
     from pypandoc import get_pandoc_path
@@ -26,8 +45,11 @@ if not PANDOC and find_spec("pypandoc"):
         pass
 PDFTOTEXT = shutil.which("pdftotext")
 PDFTOPPM = shutil.which("pdftoppm")
-TESSERACT = shutil.which("tesseract")
-SOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
+TESSERACT = find_tool(("tesseract",), ("Tesseract-OCR/tesseract.exe",))
+SOFFICE = find_tool(
+    ("soffice", "libreoffice"),
+    ("LibreOffice/program/soffice.com", "LibreOffice/program/soffice.exe"),
+)
 TESSDATA = os.environ.get("CORPUS_TESSDATA")
 TESS_ARGS = ["--tessdata-dir", TESSDATA] if TESSDATA else []
 DOC_EXT = {".pdf", ".docx", ".doc", ".pptx", ".pptm", ".xlsx", ".hwp", ".hwpx"}
@@ -274,8 +296,11 @@ def _ocr_once(img_path: Path, langs: str):
                 langs,
                 "--psm",
                 "3",
-                "txt",
-                "tsv",
+                # Custom tessdata folders may contain traineddata only, without configs/.
+                "-c",
+                "tessedit_create_txt=1",
+                "-c",
+                "tessedit_create_tsv=1",
             ],
             timeout=300,
         )
@@ -448,7 +473,13 @@ def parse_doc(p, opt):
         )
         target = Path(td) / "input.docx"
         if code or not target.is_file():
-            raise ValueError("LibreOffice conversion failed")
+            r = Result()
+            r.parser, r.status = "LibreOffice", "failed"
+            r.warnings.append(
+                f"LibreOffice produced no usable DOCX (exit {code}). "
+                "Check the DOC file and permission to run headless with a temporary profile."
+            )
+            return r
         r = parse_docx(target, opt)
         r.parser = "LibreOffice + " + r.parser
         return r

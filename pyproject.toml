@@ -8,7 +8,7 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.1.0"
+version = "0.1.1"
 description = "Build and verify a local Markdown corpus with traceable sources"
 requires-python = ">=3.10"
 dependencies = []
