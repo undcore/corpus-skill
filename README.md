@@ -2,7 +2,7 @@
 
 [한국어 사용법](https://github.com/undcore/corpus-skill/blob/main/README.ko.md) · [Agent instructions](https://github.com/undcore/corpus-skill/blob/main/SKILL.md) · [MIT License](https://github.com/undcore/corpus-skill/blob/main/LICENSE)
 
-Turn a local folder into Markdown that an agent can search and cite. Each included file gets a manifest entry with its relative path, SHA-256, extractor, status and warnings. The source stays untouched. Search is literal and local. No API key, vector database or model download is required.
+Turn a local folder into Markdown that an agent can search and cite. Each included file gets a manifest entry with its relative path, SHA-256, extractor, status and warnings. The source stays untouched. Search by literal substring or rank passages with BM25, including Korean queries. Both modes run locally without an API key or model download.
 
 ## Install
 
@@ -31,6 +31,24 @@ python scripts/corpus.py search --out ../corpus "approved" --limit 5
 ```
 
 Preview lists the included names without parsing or saving rules. Search prints one JSON object per matching line. Use `source`, `location` and `corpus_md` to inspect the surrounding text. `--all` includes uncertain OCR, partial extractions, vendor and build content. Profiles contain samples and ZIP listings contain names only. Consult the original for calculations or quotations.
+
+## Ranked passage search
+
+```sh
+python scripts/corpus.py search --out ../corpus --mode bm25 "schedule approval" --limit 5
+python scripts/corpus.py search --out ../corpus --mode bm25 "유전 알고리즘" --expand "genetic algorithm"
+```
+
+- The default `--mode literal` preserves case-insensitive line search. Use it for exact strings, punctuation, short identifiers and single syllables inside words.
+- `--mode bm25` ranks passages matching any query term. It normalizes Unicode and case, splits Hangul into overlapping syllable pairs and indexes other words and numbers. This helps match variations such as `연구계획서` and `연구 계획서`. Add related terms with repeated `--expand` options. Translation and synonym inference are manual.
+- Each result includes a `score` (higher ranks first), `snippet`, original `source`, `location` when available, `evidence`, and the Markdown body range `body_line` through `end_line`. Scores are relative to one query, not probabilities. Passages cover at most 900 characters with 100 characters of overlap within a section. Page, slide, OCR and transcript boundaries stay separate. A source can contribute multiple hits.
+- `build` creates a private `SEARCH.sqlite3` containing text and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the returned Markdown files. Run `verify` for a full audit. Older 0.1.3 corpora work in memory until you repeat the original build command to persist the index. A large legacy corpus can require substantial memory.
+
+### Measure retrieval
+
+From the repository root run `python tools/benchmark_search.py --details`. On 16 synthetic notes and 20 queries, literal search returned the labeled source first 6 times and BM25 18 times. The examples emphasize spacing and reordered words. Neither method resolved two queries requiring synonyms or translation. These numbers describe this fixture only.
+
+To evaluate your own corpus, keep an answer key outside the input and output folders. Use one JSON object per line, for example `{"query":"schedule approval","source":"minutes/may.pdf"}`. Run `python tools/benchmark_search.py --out ../corpus --cases ../answers.jsonl`. The report counts queries with the expected source among the first one and three hits, averages reciprocal rank through five hits (zero on a miss), and measures median in-process search time including integrity checks. Use `--extra 1000` on the synthetic benchmark to add background files.
 
 ## Formats
 

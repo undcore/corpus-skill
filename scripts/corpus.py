@@ -17,8 +17,10 @@ from types import SimpleNamespace
 
 if __package__:
     from . import parsers as p
+    from . import retrieval
 else:
     import parsers as p
+    import retrieval
 
 DEFAULTS = """
 .* __pycache__ node_modules venv *.pem *.key *.p12 *.pfx *.kdbx *.jks *.keystore
@@ -30,7 +32,7 @@ id_rsa* id_ed25519* id_ecdsa* *credential* *secret* *password* *private_key*
 DATABASES = ["*.db", "*.sqlite", "*.sqlite3"]
 STATE = ".corpus-state.json"
 MANIFEST = "MANIFEST.jsonl"
-BAD = {"failed", "unsupported", "needs_ocr", "needs_review", "partial"}
+BAD = retrieval.REVIEW
 UTF = "utf-8"
 
 
@@ -122,15 +124,20 @@ def inventory(root):
     return result
 
 
-def load(out, src=None, create=False):
-    if create and (not out.exists() or not any(out.iterdir())):
-        return {}, {}
+def read_state(out, src=None):
     state = out / STATE
     if not state.is_file() or linked(state):
         raise ValueError("Choose an empty output folder or a corpus created by this tool")
     meta = json.loads(state.read_text(encoding=UTF))
     if meta.get("format") != 1 or (src and meta["root_id"] != digest(str(src))):
         raise ValueError("Source root or format mismatch. Choose a new output folder")
+    return meta
+
+
+def load(out, src=None, create=False):
+    if create and (not out.exists() or not any(out.iterdir())):
+        return {}, {}
+    meta = read_state(out, src)
     actual = inventory(out)
     if actual != meta["outputs"]:
         delta = sorted(
@@ -336,9 +343,24 @@ def build(args, src, out, meta, old):
                 if p.sha256_of(stage / rel) != item["img_sha"]:
                     raise ValueError("Review image mismatch")
         summary = reports(stage, rows, skipped)
+        index = retrieval.INDEX
+        index_code = p.sha256_of(Path(retrieval.__file__))
+        if (
+            index_code == meta.get("index_code")
+            and index in meta["outputs"]
+            and list(old) == list(files)
+            and all(hit for _, hit in results)
+        ):
+            shutil.copy2(out / index, stage / index)
+            chunks = meta["chunks"]
+        else:
+            chunks = retrieval.build_index(stage, rows)
+        summary["chunks"] = chunks
         outputs = inventory(stage)
         state = dict(
             format=1,
+            chunks=chunks,
+            index_code=index_code,
             root_id=digest(str(src)),
             include_sqlite=args.include_sqlite,
             config=config,
@@ -384,63 +406,40 @@ def verify(src, meta, rows):
     return int(bool(added or removed or changed))
 
 
-def search(args, out, rows):
-    count = 0
-    for key, row in rows.items():
-        status = row["status"]
-        if status in {"failed", "binary", "metadata_only", "duplicate", "unsupported"}:
-            continue
-        if not args.all and (
-            status in BAD or row["category"] in {"third_party", "build_or_binary"}
-        ):
-            continue
-        body = (out / row["corpus_md"]).read_text(encoding=UTF).split("\n---\n", 1)[1]
-        location = None
-        evidence = "extracted"
-        for number, line in enumerate(body.splitlines(), 1):
-            if number <= 3:
-                continue
-            match = (
-                re.match(r"<!-- (page|slide) (\d+)\b", line)
-                if row["category"] == "document"
-                else None
-            )
-            if match:
-                location = " ".join(match.groups())
-                continue
-            if line.startswith("<!-- ocr:"):
-                evidence = (
-                    "uncertain_ocr"
-                    if line.endswith(("transcribed -->", "needs-review -->"))
-                    else "ocr"
-                )
-                continue
-            elif line.startswith("<!-- transcript:"):
-                evidence = "transcript"
-                continue
-            elif line.startswith(("<!-- /ocr", "<!-- /transcript")):
-                evidence = "extracted"
-                continue
-            if evidence == "uncertain_ocr" and not args.all:
-                continue
-            i = line.casefold().find(args.query.casefold())
-            if i != -1:
-                print(
-                    dump(
-                        dict(
-                            source=key,
-                            location=location,
-                            body_line=number,
-                            status=status,
-                            evidence=evidence,
-                            corpus_md=row["corpus_md"],
-                            snippet=line[max(0, i - 90) : i + len(args.query) + 120],
-                        )
-                    )
-                )
-                count += 1
-                if count >= args.limit:
-                    return 0
+def check_output(root, name, expected):
+    path = root / name
+    if (
+        not path.is_file()
+        or linked(path)
+        or linked(path.parent)
+        or p.sha256_of(path) != expected.get(name)
+    ):
+        raise ValueError(f"Output changed: {name}. Preserve edits and rebuild in an empty folder")
+
+
+def search(args, out):
+    if args.mode == "literal":
+        rows = load(out)[1].values()
+        hits = retrieval.literal(out, rows, args.query, args.all, args.limit)
+    else:
+        meta = read_state(out)
+        expected = meta["outputs"]
+        legacy_rows = None
+        if retrieval.INDEX in expected:
+            check_output(out, retrieval.INDEX, expected)
+        else:
+            legacy_rows = load(out)[1].values()
+        query = " ".join([args.query, *args.expand])
+        hits = list(retrieval.bm25(out, query, args.all, args.limit, legacy_rows))
+        checked = set()
+        for hit in hits:
+            name = md_name(hit["source"])
+            if name not in checked:
+                check_output(out, name, expected)
+                checked.add(name)
+            hit["corpus_md"] = name
+    for hit in hits:
+        print(dump(hit))
     return 0
 
 
@@ -450,7 +449,7 @@ def main(argv=None):
     sub.add_parser("doctor", help="List available optional tools and OCR languages")
     make = sub.add_parser("build", help="Create or refresh a managed corpus")
     check = sub.add_parser("verify", help="Compare the source and output hashes")
-    find = sub.add_parser("search", help="Literal case-insensitive search returning JSON Lines")
+    find = sub.add_parser("search", help="Literal or BM25 passage search returning JSON Lines")
     for cmd in (make, check, find):
         cmd.add_argument("--out", type=Path, required=True)
     for cmd in (make, check):
@@ -479,6 +478,19 @@ def main(argv=None):
     make.add_argument("--force", action="store_true", help="Reparse all included sources")
     find.add_argument("query")
     find.add_argument(
+        "--mode",
+        choices=["literal", "bm25"],
+        default="literal",
+        help="Exact substring by line (default) or ranked BM25 passages",
+    )
+    find.add_argument(
+        "--expand",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Add related BM25 search terms, e.g. a translation (repeatable)",
+    )
+    find.add_argument(
         "--all",
         action="store_true",
         help="Include review, partial and third-party text",
@@ -492,7 +504,9 @@ def main(argv=None):
     if args.command == "search":
         if args.limit < 1 or not args.query.strip():
             cli.error("Provide a non-empty query and positive limit")
-        return search(args, out, load(out)[1])
+        if args.expand and args.mode != "bm25":
+            cli.error("--expand requires --mode bm25")
+        return search(args, out)
     src = args.src.resolve()
     if not src.is_dir() or src.is_relative_to(out) or out.is_relative_to(src):
         cli.error("Use an existing source directory and separate, non-overlapping output")

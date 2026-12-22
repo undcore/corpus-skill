@@ -72,6 +72,8 @@ jobs:
         run: |
           ruff check scripts tests tools
           ruff format --check scripts tests tools
+      - name: Compare literal and BM25 retrieval on synthetic queries
+        run: python tools/benchmark_search.py --details
       - name: Build and verify the skill ZIP, wheel and source distribution
         run: |
           python -m build

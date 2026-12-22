@@ -16,6 +16,8 @@ Use Python 3.10+ and resolve `scripts/corpus.py` relative to this skill. Use abs
 
 ## Retrieve and cite
 
-Use `python scripts/corpus.py search --out CORPUS "phrase"` for literal matches. Check freshness with verify when the source is available. If necessary use `--all` to inspect partial, review and third-party candidates. Read the matching Markdown and original context before answering. Cite the original relative path and page or slide when available. Follow `duplicate_of` for identical files. For data profiles and archive listings, consult original data before making numeric claims.
+For topical questions, start with `python scripts/corpus.py search --out CORPUS --mode bm25 "terms" --limit 5`. Add known translations or synonyms with `--expand "related words"`. Korean syllable pairs help with spacing and particles. Each passage can match only some terms. Check the snippet and source, and do not interpret scores as confidence. When looking for a quotation or precise identifier use the default literal search, `python scripts/corpus.py search --out CORPUS "phrase"`.
+
+Check freshness with verify when the source is available. If necessary use `--all` to inspect partial, review and third-party candidates. Read the matching Markdown and original context before answering. Cite the original relative path and page or slide when available. Follow `duplicate_of` for identical files. For data profiles and archive listings, consult original data before making numeric claims. Keep the text-bearing `SEARCH.sqlite3` private along with the corpus.
 
 For uncertain OCR inspect `review_queue.jsonl` and its local images. Preserve unreadable spans as `[?]`. Write each reviewed transcript to a separate folder as `<img_sha>.md`, recording who or what transcribed it. Rebuild with `--ocr --transcripts DIRECTORY`. Check names, figures and dates against originals. Keep summaries and inferences separate from generated files.

@@ -25,6 +25,7 @@ SKILL = (
     "scripts/__init__.py",
     "scripts/corpus.py",
     "scripts/parsers.py",
+    "scripts/retrieval.py",
     "pyproject.toml",
 )
 
@@ -104,6 +105,8 @@ def build_skill(path):
         require(run("build", "--src", "notes")["files"] == 1, "Skill build failed")
         require(run("verify", "--src", "notes")["outputs"] == "intact", "Verification failed")
         require(run("search", "일정")["source"] == "example.txt", "Skill search failed")
+        hit = run("search", "--mode", "bm25", "확정된 회의일정")
+        require(hit["source"] == "example.txt" and hit["score"] > 0, "BM25 search failed")
 
 
 def main():
