@@ -10,5 +10,9 @@ dist/
 corpus/
 review/
 transcripts/
+SEARCH.sqlite3
+VECTORS.f32
+*.onnx
+tokenizer.json
 *.pem
 *.key

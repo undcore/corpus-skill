@@ -254,13 +254,19 @@ def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
             scores[passage] *= 1 + PROXIMITY_WEIGHT * proximity(snippet, query_terms)
         candidates[:depth] = sorted(candidates[:depth], key=order)
 
+    yield from results(db, candidates, scores, sources, include_all, limit, dedupe, edition)
+
+
+def results(db, candidates, scores, sources, include_all, limit, dedupe, edition):
+    """Resolve the same citation fields and document groups in either ranked mode."""
+
     def hit(passage):
         row = db.execute(
             """SELECT source,status,location,evidence,body_line,end_line,snippet
                FROM passages WHERE id=?""",
             (passage,),
         ).fetchone()
-        result = {**dict(row), "score": round(scores[passage], 8)}
+        result = {**dict(row), "score": round(float(scores[passage]), 8)}
         if dedupe or edition:
             result["edition_labels"] = editions.labels(result["source"])
         return result

@@ -1,0 +1,135 @@
+"""Offline vector lifecycle and ranking with a deterministic encoder double."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import corpus
+import semantic
+
+
+class FakeEncoder:
+    def __init__(self, model):
+        pass
+
+    def encode(self, texts, *, query=False):
+        np = semantic.numpy()
+        matrix = np.zeros((len(texts), semantic.DIM), dtype="<f4")
+        for i, text in enumerate(texts):
+            matrix[i, 0 if ("arrival" in text or "도착" in text) else 1] = 1
+        return matrix
+
+
+@unittest.skipUnless(find_spec("numpy"), "optional NumPy unavailable")
+class SemanticTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        self.model = base / "model"
+        self.src = base / "src"
+        self.out = base / "corpus"
+        self.src.mkdir()
+        for mock in (
+            patch.object(semantic, "Encoder", FakeEncoder),
+            patch.object(semantic, "check_model"),
+            patch.object(corpus, "tools", return_value={"languages": ["eng"]}),
+            patch.dict(os.environ, {"CORPUS_MODEL": ""}),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.note("a.txt", "leaving at noon")
+        self.note("b_v2.txt", "evening arrival")
+
+    def note(self, name, body):
+        (self.src / name).write_text(body, encoding="utf8")
+
+    def run_cli(self, *args):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(corpus.main([*args, "--out", str(self.out)]), 0)
+        return [json.loads(line) for line in stdout.getvalue().splitlines()]
+
+    def build(self, *args):
+        return self.run_cli("build", "--src", str(self.src), *args)[0]
+
+    def search(self, *args):
+        return self.run_cli(
+            "search", "도착", "--mode", "semantic", "--model", str(self.model), *args
+        )
+
+    def test_refresh_persists_content_and_drops_stale_passages(self):
+        self.build()
+        with self.assertRaisesRegex(ValueError, "build with --model"):
+            self.search()
+        self.assertEqual(self.build("--model", str(self.model))["encoded"], 2)
+        self.assertEqual(self.search("--limit", "1")[0]["source"], "b_v2.txt")
+        with self.assertRaisesRegex(ValueError, "--drop-vectors"):
+            self.build()
+        with patch.dict(os.environ, {"CORPUS_MODEL": str(self.model)}):
+            self.assertEqual(self.build()["encoded"], 0)
+            (self.src / "a.txt").unlink()
+            self.note("c.txt", "sunset")
+            result = self.build()
+            self.assertEqual((result["encoded"], result["reused_vectors"]), (1, 1))
+        self.assertEqual([h["source"] for h in self.search()], ["b_v2.txt", "c.txt"])
+        self.assertEqual(self.run_cli("verify", "--src", str(self.src))[0]["outputs"], "intact")
+        self.build("--drop-vectors")
+        self.assertFalse((self.out / semantic.VECTORS).exists())
+        self.assertTrue(self.run_cli("search", "sunset", "--mode", "bm25"))
+
+    def test_privacy_grouping_and_integrity(self):
+        (self.src / "vendor").mkdir()
+        self.note("vendor/extra.txt", "arrival hidden")
+        self.note("c_v3.txt", "evening  arrival")
+        self.build("--model", str(self.model))
+        self.assertEqual(len(self.search()), 3)
+        self.assertEqual(len(self.search("--all")), 4)
+        self.assertEqual([h["source"] for h in self.search("--edition", "v3")], ["c_v3.txt"])
+        hit = self.search("--dedupe", "--limit", "1")[0]
+        self.assertEqual(hit["score"], 1.0)
+        self.assertEqual(hit["alternates"][0]["corpus_md"], corpus.md_name("c_v3.txt"))
+        (self.out / semantic.VECTORS).write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "VECTORS"):
+            self.search()
+
+    def test_failed_refresh_preserves_previous_index(self):
+        self.build("--model", str(self.model))
+        self.note("a.txt", "changed")
+        with patch.object(FakeEncoder, "encode", side_effect=ValueError("inference failed")):
+            with self.assertRaisesRegex(ValueError, "inference failed"):
+                self.build("--model", str(self.model))
+        self.assertEqual(self.search()[0]["source"], "b_v2.txt")
+
+    def test_empty_index(self):
+        for item in self.src.iterdir():
+            item.unlink()
+        self.assertEqual(self.build("--model", str(self.model))["vectors"], 0)
+        self.assertEqual(self.search(), [])
+
+
+class ModelTests(unittest.TestCase):
+    def test_fetch_does_not_overwrite_foreign_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tokenizer.json"
+            path.write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "Refusing"):
+                semantic.fetch_model(path.parent)
+            self.assertEqual(path.read_bytes(), b"other")
+
+    @unittest.skipUnless(os.getenv("CORPUS_TEST_MODEL"), "set CORPUS_TEST_MODEL for local E5")
+    def test_real_cross_language(self):
+        model = semantic.Encoder(Path(os.environ["CORPUS_TEST_MODEL"]))
+        passages = model.encode(
+            ["The last train leaves at midnight.", "Lemon cake needs flour and sugar."]
+        )
+        q = model.encode(["기차 막차는 언제 출발하나요?"], query=True)[0]
+        self.assertGreater(passages[0] @ q, passages[1] @ q)

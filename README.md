@@ -2,7 +2,7 @@
 
 [한국어 사용법](https://github.com/undcore/corpus-skill/blob/main/README.ko.md) · [Agent instructions](https://github.com/undcore/corpus-skill/blob/main/SKILL.md) · [MIT License](https://github.com/undcore/corpus-skill/blob/main/LICENSE)
 
-Turn a local folder into Markdown that an agent can search and cite. Each included file gets a manifest entry with its relative path, SHA-256, extractor, status and warnings. The source stays untouched. Search by literal substring or rank passages with BM25, including Korean queries. Both modes run locally without an API key or model download.
+Search saved papers, notes and reports and cite the original file, PDF page or slide. Literal and BM25 search work without a model. Optional multilingual embeddings let you retrieve passages across languages. Extraction, embedding and search run locally. The source stays untouched.
 
 ## Install
 
@@ -32,6 +32,25 @@ python scripts/corpus.py search --out ../corpus "approved" --limit 5
 
 Preview lists the included names without parsing or saving rules. Search prints one JSON object per matching line. Use `source`, `location` and `corpus_md` to inspect the surrounding text. `--all` includes uncertain OCR, partial extractions, vendor and build content. Profiles contain samples and ZIP listings contain names only. Consult the original for calculations or quotations.
 
+## Ask questions about a saved collection
+
+Save articles as Markdown with their source URLs and put papers, reports and notes in the same input folder. The skill retrieves supporting passages for your answering agent. Web collection and answer generation are separate steps.
+
+Use separate directories for the model, sources and corpus. Install dependencies and download the model once.
+
+```sh
+python -m pip install ".[documents,semantic]"
+corpus-skill fetch-model --model ../e5
+corpus-skill build --src ../notes --out ../corpus --model ../e5
+corpus-skill search --out ../corpus --mode semantic --model ../e5 "Why did the schedule change?" --limit 5
+```
+
+`fetch-model` downloads the ONNX model and tokenizer (about 487 MB) from a pinned [multilingual-e5-small revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx) and checks their SHA-256 digests. You can copy the verified folder to an offline machine. Model weights are distributed separately. CPU is the default. When using a compatible ONNX Runtime installation, set `CORPUS_PROVIDER` to `DmlExecutionProvider` or `CUDAExecutionProvider` to request GPU execution.
+
+- Search embeds the question and compares it with stored 384-dimensional passage vectors using cosine similarity. E5 inputs are truncated to 512 tokens including prefixes. The closest passage may be unrelated. Verify the original and check names and numbers with literal or BM25 search before citing.
+- After edits, repeat the original build with the same options. Unchanged passage content reuses its vectors and removed passages leave the index. The build reports newly encoded distinct texts in `encoded` and rows copied from the previous index in `reused_vectors`. Set `CORPUS_MODEL` instead of repeating the model path for queries and refreshes of an existing vector corpus. To remove vectors explicitly, rebuild with `--drop-vectors`.
+- Keep `VECTORS.f32`, `SEARCH.sqlite3` and extracted text private. An answering agent may send retrieved excerpts to its provider. Use a local answering model as well for a fully offline workflow.
+
 ## Ranked passage search
 
 ```sh
@@ -54,7 +73,7 @@ python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --
 python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --edition "reports/budget_v2_final.pdf"
 ```
 
-For a v0.2.0 or v0.2.1 disk index, repeat the original `build` command once before using `--dedupe`. Ordinary search and edition filtering work immediately. Both options require BM25, work together and leave the original files untouched.
+For a v0.2.0 or v0.2.1 disk index, repeat the original `build` command once before using `--dedupe`. Both options work together in BM25 and semantic modes and leave the original files untouched.
 
 - `--dedupe` selects the highest-scoring passage per file, then groups similar documents. The highest-ranked file represents the group. `--limit` counts representatives. Each entry in `alternates` retains its own source, passage, location and estimated `similarity` to the representative. Inspect these entries or search without grouping to find other passages.
 - Grouping estimates Jaccard similarity using up to 256 sampled five-word sequences per document. Both the length ratio and similarity must reach 0.8. With fewer than 40 comparable sequences, only identical whitespace-normalized passage content qualifies. Separate reports using a common template can look alike. Check figures and quotations against the specific edition.

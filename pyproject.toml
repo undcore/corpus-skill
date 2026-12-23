@@ -8,8 +8,8 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.2.2"
-description = "Build, verify and search local Markdown passages with Korean-aware BM25"
+version = "0.3.0"
+description = "Build and search local document collections with BM25 and offline multilingual embeddings"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,6 +24,7 @@ Issues = "https://github.com/undcore/corpus-skill/issues"
 corpus-skill = "corpus_skill.corpus:cli_entry"
 
 [project.optional-dependencies]
+semantic = ["numpy>=1.24", "onnxruntime>=1.18", "tokenizers>=0.21,<1"]
 documents = ["olefile>=0.47", "pypdf>=5", "pypandoc-binary>=1.15", "Pillow>=10"]
 
 [tool.ruff]

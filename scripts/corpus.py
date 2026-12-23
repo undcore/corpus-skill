@@ -4,6 +4,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -17,10 +18,11 @@ from types import SimpleNamespace
 
 if __package__:
     from . import parsers as p
-    from . import retrieval
+    from . import retrieval, semantic
 else:
     import parsers as p
     import retrieval
+    import semantic
 
 DEFAULTS = """
 .* __pycache__ node_modules venv *.pem *.key *.p12 *.pfx *.kdbx *.jks *.keystore
@@ -274,7 +276,25 @@ def reports(stage, rows, skipped):
     )
 
 
+def embedding_progress(done, total):
+    if total >= 1024 and (done % 1024 == 0 or done == total):
+        print(f"Embedded {done}/{total} distinct passages", file=sys.stderr, flush=True)
+
+
 def build(args, src, out, meta, old):
+    existing = semantic.VECTORS in meta.get("outputs", {})
+    model = args.model
+    if existing and not args.drop_vectors and not model:
+        if not os.getenv("CORPUS_MODEL"):
+            raise ValueError(
+                "This corpus uses vectors. Supply --model, CORPUS_MODEL or --drop-vectors"
+            )
+        model = Path(os.environ["CORPUS_MODEL"])
+    if model:
+        model = model.resolve()
+        if model.is_relative_to(src) or model.is_relative_to(out):
+            raise ValueError("Keep the model outside the source and corpus")
+        semantic.check_model(model)
     env = tools()
     args.langs = args.langs or ("kor+eng" if {"kor", "eng"} <= set(env["languages"]) else "eng")
     if args.ocr and not set(args.langs.split("+")) <= set(env["languages"]):
@@ -345,17 +365,34 @@ def build(args, src, out, meta, old):
         summary = reports(stage, rows, skipped)
         index = retrieval.INDEX
         index_code = [p.sha256_of(Path(m.__file__)) for m in (retrieval, retrieval.editions)]
-        if (
+        unchanged = (
             index_code == meta.get("index_code")
             and index in meta["outputs"]
             and list(old) == list(files)
             and all(hit for _, hit in results)
-        ):
+        )
+        if unchanged:
             shutil.copy2(out / index, stage / index)
             chunks = meta["chunks"]
         else:
             chunks = retrieval.build_index(stage, rows)
         summary["chunks"] = chunks
+        if model:
+            reusable = existing and meta.get("embedding") == semantic.MODEL_ID
+            if unchanged and reusable:
+                shutil.copy2(out / semantic.VECTORS, stage / semantic.VECTORS)
+                summary.update(vectors=chunks, encoded=0, reused_vectors=chunks)
+            else:
+                previous_vectors = (out / index, out / semantic.VECTORS) if reusable else None
+                summary.update(
+                    semantic.build(
+                        stage / index,
+                        stage / semantic.VECTORS,
+                        model,
+                        previous_vectors,
+                        progress=embedding_progress,
+                    )
+                )
         outputs = inventory(stage)
         state = dict(
             format=1,
@@ -367,6 +404,8 @@ def build(args, src, out, meta, old):
             exclude=args.exclude,
             outputs=outputs,
         )
+        if model:
+            state["embedding"] = semantic.MODEL_ID
         write(stage / STATE, dump(state) + "\n")
         previous = meta.get("outputs", {})
         if out.exists() and inventory(out) != previous:
@@ -430,17 +469,35 @@ def search(args, out):
         else:
             legacy_rows = load(out)[1].values()
         query = " ".join([args.query, *args.expand])
-        hits = list(
-            retrieval.bm25(
+        if args.mode == "semantic":
+            if (
+                legacy_rows is not None
+                or meta.get("embedding") != semantic.MODEL_ID
+                or semantic.VECTORS not in expected
+            ):
+                raise ValueError("Run build with --model before semantic search")
+            check_output(out, semantic.VECTORS, expected)
+            hits = semantic.search(
                 out,
                 query,
+                args.model,
                 args.all,
                 args.limit,
-                legacy_rows,
                 dedupe=args.dedupe,
                 edition=args.edition,
             )
-        )
+        else:
+            hits = list(
+                retrieval.bm25(
+                    out,
+                    query,
+                    args.all,
+                    args.limit,
+                    legacy_rows,
+                    dedupe=args.dedupe,
+                    edition=args.edition,
+                )
+            )
         checked = set()
         for hit in (item for leader in hits for item in (leader, *leader.get("alternates", []))):
             name = md_name(hit["source"])
@@ -457,9 +514,23 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="List available optional tools and OCR languages")
+    download = sub.add_parser(
+        "fetch-model", help="Download and verify the pinned multilingual E5 model"
+    )
+    download.add_argument("--model", type=Path, required=True)
     make = sub.add_parser("build", help="Create or refresh a managed corpus")
     check = sub.add_parser("verify", help="Compare the source and output hashes")
-    find = sub.add_parser("search", help="Literal or BM25 passage search returning JSON Lines")
+    find = sub.add_parser(
+        "search", help="Literal, BM25 or local semantic search returning JSON Lines"
+    )
+    vectors = make.add_mutually_exclusive_group()
+    vectors.add_argument(
+        "--model", type=Path, help="Build local multilingual E5 vectors with this model directory"
+    )
+    vectors.add_argument(
+        "--drop-vectors", action="store_true", help="Remove the optional vector index on refresh"
+    )
+    find.add_argument("--model", type=Path, help="Local E5 model directory for semantic search")
     for cmd in (make, check, find):
         cmd.add_argument("--out", type=Path, required=True)
     for cmd in (make, check):
@@ -489,9 +560,9 @@ def main(argv=None):
     find.add_argument("query")
     find.add_argument(
         "--mode",
-        choices=["literal", "bm25"],
+        choices=["literal", "bm25", "semantic"],
         default="literal",
-        help="Exact substring by line (default) or ranked BM25 passages",
+        help="Exact substring by line (default), BM25 or semantic ranking",
     )
     find.add_argument(
         "--expand",
@@ -509,14 +580,28 @@ def main(argv=None):
     find.add_argument(
         "--dedupe",
         action="store_true",
-        help="Group similar BM25 documents and retain alternate citations",
+        help="Group similar ranked documents and retain alternate citations",
     )
     find.add_argument(
-        "--edition", help="Filter BM25 by a filename label or exact relative source path"
+        "--edition", help="Filter ranked results by a filename label or exact relative source path"
     )
     args = cli.parse_args(argv)
+    if args.command == "fetch-model":
+        semantic.fetch_model(args.model.resolve())
+        print(dump({"model": semantic.MODEL_ID}))
+        return 0
     if args.command == "doctor":
-        print(dump(tools()))
+        print(
+            dump(
+                {
+                    **tools(),
+                    "semantic_packages": {
+                        name: find_spec(name) is not None
+                        for name in ("numpy", "onnxruntime", "tokenizers")
+                    },
+                }
+            )
+        )
         return 0
     out = args.out.resolve()
     if args.command == "search":
@@ -524,8 +609,15 @@ def main(argv=None):
             cli.error("Provide a non-empty query and positive limit")
         if args.expand and args.mode != "bm25":
             cli.error("--expand requires --mode bm25")
-        if (args.dedupe or args.edition is not None) and args.mode != "bm25":
-            cli.error("--dedupe and --edition require --mode bm25")
+        if (args.dedupe or args.edition is not None) and args.mode == "literal":
+            cli.error("--dedupe and --edition require a ranked mode")
+        if args.mode == "semantic":
+            if args.model is None and os.getenv("CORPUS_MODEL"):
+                args.model = Path(os.environ["CORPUS_MODEL"])
+            if args.model is None:
+                cli.error("Supply --model or set CORPUS_MODEL for semantic search")
+        elif args.model is not None:
+            cli.error("Search with --model requires --mode semantic")
         if args.edition is not None and not args.edition.strip():
             cli.error("Provide a non-empty edition")
         return search(args, out)
