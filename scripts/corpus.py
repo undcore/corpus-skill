@@ -479,12 +479,13 @@ def search(args, out):
             check_output(out, semantic.VECTORS, expected)
             hits = semantic.search(
                 out,
-                query,
+                args.query,
                 args.model,
                 args.all,
                 args.limit,
                 dedupe=args.dedupe,
                 edition=args.edition,
+                expand=args.expand,
             )
         else:
             hits = list(
@@ -569,7 +570,7 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="TEXT",
-        help="Add related BM25 search terms, e.g. a translation (repeatable)",
+        help="Add BM25 terms or a separate semantic query, e.g. a translation (repeatable)",
     )
     find.add_argument(
         "--all",
@@ -607,8 +608,12 @@ def main(argv=None):
     if args.command == "search":
         if args.limit < 1 or not args.query.strip():
             cli.error("Provide a non-empty query and positive limit")
-        if args.expand and args.mode != "bm25":
-            cli.error("--expand requires --mode bm25")
+        if args.expand and args.mode == "literal":
+            cli.error("--expand requires a ranked mode")
+        if args.mode == "semantic" and (
+            len(args.expand) > 7 or any(not x.strip() for x in args.expand)
+        ):
+            cli.error("Use at most seven non-empty semantic expansions")
         if (args.dedupe or args.edition is not None) and args.mode == "literal":
             cli.error("--dedupe and --edition require a ranked mode")
         if args.mode == "semantic":

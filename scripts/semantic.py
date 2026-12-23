@@ -179,7 +179,7 @@ def build(index, target, model, previous=None, *, progress=None):
 def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=None):
     """Exact cosine ranking of normalized vectors in passage ID order."""
     np = numpy()
-    values = matrix @ query_vector
+    values = matrix @ np.atleast_2d(query_vector).T
     sources = {}
     if edition or dedupe:
         sources = dict(db.execute("SELECT id,source FROM passages WHERE hidden<=?", (include_all,)))
@@ -193,17 +193,38 @@ def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=
             dtype=np.int64,
         )
     ids.sort()
-    order = np.argsort(-values[ids - 1], kind="stable")
+    # Interleave the independently ranked phrasings. Cosines across languages
+    # can have different baselines, so a global maximum can bury one language.
+    order = np.argsort(-values[ids - 1], axis=0, kind="stable")
     if not dedupe:
         order = order[:limit]
-    candidates = ids[order].tolist()
-    scores = {i: values[i - 1] for i in candidates}
+    scores = {}
+    matched = {}
+    for pos, offset in enumerate(order.flat):
+        i = int(ids[offset])
+        if i not in scores:
+            column = pos % values.shape[1]
+            scores[i] = values[i - 1, column]
+            matched[i] = column
+            if not dedupe and len(scores) == limit:
+                break
+    candidates = list(scores)
     return list(
-        retrieval.results(db, candidates, scores, sources, include_all, limit, dedupe, edition)
+        retrieval.results(
+            db,
+            candidates,
+            scores,
+            sources,
+            include_all,
+            limit,
+            dedupe,
+            edition,
+            query_indices=matched if values.shape[1] > 1 else None,
+        )
     )
 
 
-def search(root, query, model, include_all, limit, *, dedupe=False, edition=None):
+def search(root, query, model, include_all, limit, *, dedupe=False, edition=None, expand=()):
     np = numpy()
     path = root / VECTORS
     try:
@@ -215,7 +236,7 @@ def search(root, query, model, include_all, limit, *, dedupe=False, edition=None
             if not count:
                 return []
             matrix = np.memmap(path, dtype="<f4", mode="r", shape=(count, DIM))
-            vector = Encoder(model).encode([query], query=True)[0]
+            vector = Encoder(model).encode([query, *expand], query=True)
             return rank(db, matrix, vector, include_all, limit, dedupe=dedupe, edition=edition)
     except sqlite3.DatabaseError as exc:
         raise ValueError("Invalid semantic index. Repeat build with --model") from exc

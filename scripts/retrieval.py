@@ -257,7 +257,9 @@ def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
     yield from results(db, candidates, scores, sources, include_all, limit, dedupe, edition)
 
 
-def results(db, candidates, scores, sources, include_all, limit, dedupe, edition):
+def results(
+    db, candidates, scores, sources, include_all, limit, dedupe, edition, *, query_indices=None
+):
     """Resolve the same citation fields and document groups in either ranked mode."""
 
     def hit(passage):
@@ -267,6 +269,8 @@ def results(db, candidates, scores, sources, include_all, limit, dedupe, edition
             (passage,),
         ).fetchone()
         result = {**dict(row), "score": round(float(scores[passage]), 8)}
+        if query_indices is not None:
+            result["query_index"] = query_indices[passage]
         if dedupe or edition:
             result["edition_labels"] = editions.labels(result["source"])
         return result

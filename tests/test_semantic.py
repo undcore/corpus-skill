@@ -109,6 +109,16 @@ class SemanticTests(unittest.TestCase):
                 self.build("--model", str(self.model))
         self.assertEqual(self.search()[0]["source"], "b_v2.txt")
 
+    def test_query_expansions_interleave_distinct_passages(self):
+        self.note("c.txt", "another arrival")
+        self.build("--model", str(self.model))
+        hits = self.search("--expand", "departure", "--expand", "arrival")
+        self.assertEqual([h["source"] for h in hits], ["b_v2.txt", "a.txt", "c.txt"])
+        self.assertEqual([h["query_index"] for h in hits], [0, 1, 0])
+        self.assertEqual(self.search("--expand", "departure", "--limit", "2"), hits[:2])
+        self.assertEqual(self.search("--dedupe", "--expand", "departure")[1]["query_index"], 1)
+        self.assertNotIn("query_index", self.search()[0])
+
     def test_empty_index(self):
         for item in self.src.iterdir():
             item.unlink()

@@ -43,11 +43,13 @@ python -m pip install ".[documents,semantic]"
 corpus-skill fetch-model --model ../e5
 corpus-skill build --src ../notes --out ../corpus --model ../e5
 corpus-skill search --out ../corpus --mode semantic --model ../e5 "Why did the schedule change?" --limit 5
+corpus-skill search --out ../corpus --mode semantic --model ../e5 "일정 변경" --expand "schedule changes" --limit 10
 ```
 
 `fetch-model` downloads the ONNX model and tokenizer (about 487 MB) from a pinned [multilingual-e5-small revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx) and checks their SHA-256 digests. You can copy the verified folder to an offline machine. Model weights are distributed separately. CPU is the default. When using a compatible ONNX Runtime installation, set `CORPUS_PROVIDER` to `DmlExecutionProvider` or `CUDAExecutionProvider` to request GPU execution.
 
 - Search embeds the question and compares it with stored 384-dimensional passage vectors using cosine similarity. E5 inputs are truncated to 512 tokens including prefixes. The closest passage may be unrelated. Verify the original and check names and numbers with literal or BM25 search before citing.
+- Same-language results can dominate a multilingual collection. For a specific language try its terms directly, or supply up to seven alternate phrasings via `--expand`. Semantic mode embeds each separately and interleaves their rankings, skipping repeated passages. With expansions, `query_index` identifies the original (0) or the alternate (1–7). The score belongs to that query, so the combined list need not descend by score. Translation is supplied by the caller.
 - After edits, repeat the original build with the same options. Unchanged passage content reuses its vectors and removed passages leave the index. The build reports newly encoded distinct texts in `encoded` and rows copied from the previous index in `reused_vectors`. Set `CORPUS_MODEL` instead of repeating the model path for queries and refreshes of an existing vector corpus. To remove vectors explicitly, rebuild with `--drop-vectors`.
 - Keep `VECTORS.f32`, `SEARCH.sqlite3` and extracted text private. An answering agent may send retrieved excerpts to its provider. Use a local answering model as well for a fully offline workflow.
 
