@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import sys
 import tempfile
 from collections import Counter
@@ -47,11 +46,8 @@ def digest(value):
     return hashlib.sha256(value.encode(UTF)).hexdigest()
 
 
-def linked(path):
-    return path.is_symlink() or bool(
-        getattr(path.lstat(), "st_file_attributes", 0)
-        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    )
+linked = retrieval.linked
+md_name = retrieval.md_name
 
 
 def scan(src, extra, include_sqlite=False):
@@ -159,10 +155,6 @@ def load(out, src=None, create=False):
             raise ValueError("Invalid manifest entry")
         rows[key] = row
     return meta, rows
-
-
-def md_name(key):
-    return "files/" + digest(key)[:32] + ".md"
 
 
 def extract(path, key, sha, duplicate, args, stage):
@@ -283,7 +275,9 @@ def embedding_progress(done, total):
 
 
 def build(args, src, out, meta, old):
-    existing = semantic.VECTORS in meta.get("outputs", {})
+    existing = semantic.stored_format(meta)
+    fmt = args.vector_format or meta.get("vector_format", semantic.DEFAULT_FORMAT)
+    filename = semantic.FORMATS[fmt]
     model = args.model
     if existing and not args.drop_vectors and not model:
         if not os.getenv("CORPUS_MODEL"):
@@ -291,6 +285,8 @@ def build(args, src, out, meta, old):
                 "This corpus uses vectors. Supply --model, CORPUS_MODEL or --drop-vectors"
             )
         model = Path(os.environ["CORPUS_MODEL"])
+    if args.vector_format and not model:
+        raise ValueError("--vector-format requires a vector build with --model")
     if model:
         model = model.resolve()
         if model.is_relative_to(src) or model.is_relative_to(out):
@@ -380,15 +376,18 @@ def build(args, src, out, meta, old):
         summary["chunks"] = chunks
         if model:
             reusable = existing and meta.get("embedding") == semantic.MODEL_ID
-            if unchanged and reusable:
-                shutil.copy2(out / semantic.VECTORS, stage / semantic.VECTORS)
+            summary["vector_format"] = fmt
+            if unchanged and reusable and existing == fmt:
+                shutil.copy2(out / filename, stage / filename)
                 summary.update(vectors=chunks, encoded=0, reused_vectors=chunks)
             else:
-                previous_vectors = (out / index, out / semantic.VECTORS) if reusable else None
+                previous_vectors = (
+                    (out / index, out / semantic.FORMATS[existing]) if reusable else None
+                )
                 summary.update(
                     semantic.build(
                         stage / index,
-                        stage / semantic.VECTORS,
+                        stage / filename,
                         model,
                         previous_vectors,
                         progress=embedding_progress,
@@ -407,6 +406,7 @@ def build(args, src, out, meta, old):
         )
         if model:
             state["embedding"] = semantic.MODEL_ID
+            state["vector_format"] = fmt
         write(stage / STATE, dump(state) + "\n")
         previous = meta.get("outputs", {})
         if out.exists() and inventory(out) != previous:
@@ -471,13 +471,10 @@ def retrieve(args, out):
             legacy_rows = load(out)[1].values()
         query = " ".join([args.query, *args.expand])
         if args.mode == "semantic":
-            if (
-                legacy_rows is not None
-                or meta.get("embedding") != semantic.MODEL_ID
-                or semantic.VECTORS not in expected
-            ):
+            fmt = semantic.stored_format(meta)
+            if legacy_rows is not None or meta.get("embedding") != semantic.MODEL_ID or not fmt:
                 raise ValueError("Run build with --model before semantic search")
-            check_output(out, semantic.VECTORS, expected)
+            check_output(out, semantic.FORMATS[fmt], expected)
             hits = semantic.search(
                 out,
                 args.query,
@@ -487,6 +484,7 @@ def retrieve(args, out):
                 dedupe=args.dedupe,
                 edition=args.edition,
                 expand=args.expand,
+                fmt=fmt,
             )
         else:
             hits = list(
@@ -551,6 +549,11 @@ def main(argv=None):
     )
     vectors.add_argument(
         "--drop-vectors", action="store_true", help="Remove the optional vector index on refresh"
+    )
+    make.add_argument(
+        "--vector-format",
+        choices=tuple(semantic.FORMATS),
+        help="Vector storage (default int16, preserves explicit format on refresh)",
     )
     find.add_argument("--model", type=Path, help="Local E5 model directory for semantic search")
     for cmd in (make, check):

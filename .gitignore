@@ -12,6 +12,8 @@ review/
 transcripts/
 SEARCH.sqlite3
 VECTORS.f32
+VECTORS.i16
+VECTORS.i8
 *.onnx
 tokenizer.json
 *.pem

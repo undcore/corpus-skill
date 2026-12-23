@@ -18,9 +18,52 @@ FILES = {
     "model.onnx": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
 }
 MODEL_ID = f"intfloat/multilingual-e5-small@{REVISION}:mean-v1"
-VECTORS = "VECTORS.f32"
+DEFAULT_FORMAT = "int16"
+FORMATS = {"float32": "VECTORS.f32", "int16": "VECTORS.i16", "int8": "VECTORS.i8"}
+VECTORS = FORMATS[DEFAULT_FORMAT]
 DIM = 384
-WIDTH = DIM * 4
+
+
+def stored_format(meta):
+    # Pre-0.3.2 corpora have only the original file name.
+    fmt = meta.get("vector_format", "float32")
+    if fmt not in FORMATS:
+        raise ValueError("Unknown vector format")
+    return fmt if FORMATS[fmt] in meta.get("outputs", {}) else None
+
+
+def dtype_for(path):
+    for fmt, name in FORMATS.items():
+        if path.name == name:
+            return numpy().dtype(fmt).newbyteorder("<")
+    raise ValueError("Unknown vector file")
+
+
+def quantize(vectors, dtype):
+    """Symmetric per-row quantization. Positive row scales cancel in cosine."""
+    np = numpy()
+    if dtype.kind == "f":
+        return vectors.astype(dtype, copy=False)
+    peak = np.max(np.abs(vectors), axis=-1, keepdims=True)
+    if (peak == 0).any() or not np.isfinite(peak).all():
+        raise ValueError("Invalid embedding for quantization")
+    return np.rint((vectors / peak) * np.iinfo(dtype).max).astype(dtype)
+
+
+def similarities(matrix, queries):
+    np = numpy()
+    q = np.atleast_2d(queries).T
+    if matrix.dtype.kind == "f":
+        return matrix @ q
+    scores = np.empty((len(matrix), q.shape[1]), dtype=np.float32)
+    # Bound temporary memory independently of the corpus size.
+    for start in range(0, len(matrix), 2048):
+        block = matrix[start : start + 2048].astype(np.float32)
+        norms = np.sqrt(np.einsum("ij,ij->i", block, block))
+        if (norms == 0).any():
+            raise ValueError("Invalid vector. Repeat build with --model")
+        scores[start : start + len(block)] = (block @ q) / norms[:, None]
+    return scores
 
 
 def digest(path):
@@ -125,21 +168,25 @@ def connect(index):
 
 def passages(index):
     with closing(connect(index)) as db:
-        for row, snippet in db.execute("SELECT id,snippet FROM passages ORDER BY id"):
+        for row, snippet in retrieval.Reader(db).all_texts():
             yield row - 1, snippet
 
 
 def build(index, target, model, previous=None, *, progress=None):
-    """Write a dense float32 row per passage. Only use verified previous outputs."""
+    """Reuse identical encodings or quantize pristine float32 rows once."""
     np = numpy()
+    dtype = dtype_for(target)
+    width = DIM * dtype.itemsize
     cache = {}
     old = None
     if previous:
         old_index, old_file = previous
-        for row, snippet in passages(old_index):
-            cache[hashlib.sha256(snippet.encode()).digest()] = row
-        if cache:
-            old = np.memmap(old_file, mode="r", dtype="<f4").reshape(-1, DIM)
+        old_dtype = dtype_for(old_file)
+        if old_dtype == dtype or old_dtype.kind == "f":
+            for row, snippet in passages(old_index):
+                cache[hashlib.sha256(snippet.encode()).digest()] = row
+            if cache:
+                old = np.memmap(old_file, mode="r", dtype=old_dtype).reshape(-1, DIM)
     pending = {}
     count = 0
     with target.open("wb") as stream:
@@ -149,10 +196,13 @@ def build(index, target, model, previous=None, *, progress=None):
             count += 1
             key = hashlib.sha256(snippet.encode()).digest()
             if key in cache:
-                stream.write(old[cache[key]].tobytes())
+                vec = old[cache[key]]
+                if old.dtype != dtype:
+                    vec = quantize(vec, dtype)
+                stream.write(vec.tobytes())
             else:
                 pending.setdefault(snippet, []).append(row)
-                stream.write(bytes(WIDTH))
+                stream.write(bytes(width))
     if pending:
         encoder = Encoder(model)
         ordered = sorted(pending, key=len)
@@ -163,9 +213,9 @@ def build(index, target, model, previous=None, *, progress=None):
                 vectors = encoder.encode(texts)
                 if vectors.shape != (len(texts), DIM):
                     raise ValueError("Unexpected embedding dimensions")
-                for text, vector in zip(texts, vectors):
+                for text, vector in zip(texts, quantize(vectors, dtype)):
                     for row in pending[text]:
-                        stream.seek(row * WIDTH)
+                        stream.seek(row * width)
                         stream.write(vector.tobytes())
                 if progress:
                     progress(start + len(texts), len(ordered))
@@ -179,7 +229,7 @@ def build(index, target, model, previous=None, *, progress=None):
 def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=None):
     """Exact cosine ranking of normalized vectors in passage ID order."""
     np = numpy()
-    values = matrix @ np.atleast_2d(query_vector).T
+    values = similarities(matrix, query_vector)
     sources = {}
     if edition or dedupe:
         sources = dict(db.execute("SELECT id,source FROM passages WHERE hidden<=?", (include_all,)))
@@ -224,18 +274,30 @@ def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=
     )
 
 
-def search(root, query, model, include_all, limit, *, dedupe=False, edition=None, expand=()):
+def search(
+    root,
+    query,
+    model,
+    include_all,
+    limit,
+    *,
+    dedupe=False,
+    edition=None,
+    expand=(),
+    fmt=DEFAULT_FORMAT,
+):
     np = numpy()
-    path = root / VECTORS
+    path = root / FORMATS[fmt]
+    dtype = dtype_for(path)
     try:
         with closing(connect(root / retrieval.INDEX)) as db:
             db.row_factory = sqlite3.Row
             count, last = db.execute("SELECT count(*), max(id) FROM passages").fetchone()
-            if count != (last or 0) or path.stat().st_size != count * WIDTH:
+            if count != (last or 0) or path.stat().st_size != count * DIM * dtype.itemsize:
                 raise ValueError("Vector index size mismatch. Repeat build with --model")
             if not count:
                 return []
-            matrix = np.memmap(path, dtype="<f4", mode="r", shape=(count, DIM))
+            matrix = np.memmap(path, dtype=dtype, mode="r", shape=(count, DIM))
             vector = Encoder(model).encode([query, *expand], query=True)
             return rank(db, matrix, vector, include_all, limit, dedupe=dedupe, edition=edition)
     except sqlite3.DatabaseError as exc:

@@ -56,7 +56,21 @@ corpus search --out ../corpus --mode semantic --model ../e5 "일정 변경" --ex
 - Search embeds the question and compares it with stored 384-dimensional passage vectors using cosine similarity. E5 inputs are truncated to 512 tokens including prefixes. The closest passage may be unrelated. Verify the original and check names and numbers with literal or BM25 search before citing.
 - Same-language results can dominate a multilingual collection. For a specific language try its terms directly, or supply up to seven alternate phrasings via `--expand`. Semantic mode embeds each separately and interleaves their rankings, skipping repeated passages. With expansions, `query_index` identifies the original (0) or the alternate (1–7). The score belongs to that query, so the combined list need not descend by score. Translation is supplied by the caller.
 - After edits, repeat the original build with the same options. Unchanged passage content reuses its vectors and removed passages leave the index. The build reports newly encoded distinct texts in `encoded` and rows copied from the previous index in `reused_vectors`. Set `CORPUS_MODEL` instead of repeating the model path for queries and refreshes of an existing vector corpus. To remove vectors explicitly, rebuild with `--drop-vectors`.
-- Keep `VECTORS.f32`, `SEARCH.sqlite3` and extracted text private. An answering agent may send retrieved excerpts to its provider. Use a local answering model as well for a fully offline workflow.
+- Keep `VECTORS.*`, `SEARCH.sqlite3` and extracted text private. An answering agent may send retrieved excerpts to its provider. Use a local answering model as well for a fully offline workflow.
+
+### Storage and upgrades in v0.3.2
+
+Search existing corpora directly. To reclaim space, repeat your original build with the same source, output, conversion flags and model. Keep the entire output directory together. SQLite stores term counts and positions in the generated Markdown. Removing the Markdown breaks retrieval.
+
+| `build --vector-format` | File | Bytes per passage | Use |
+| --- | --- | ---: | --- |
+| `int16` (default) | `VECTORS.i16` | 768 | Half the vector storage with fine precision |
+| `int8` | `VECTORS.i8` | 384 | Smallest index, higher risk of changed rankings |
+| `float32` | `VECTORS.f32` | 1,536 | Original embedding precision |
+
+The first vector rebuild of an older corpus defaults to `int16`. Add `--vector-format float32` to retain full precision. Subsequent builds remember the selected format. Matching float32 vectors can be quantized locally without running the encoder again. Switching away from an integer format re-embeds the text. The model size stays the same.
+
+Integer formats scale each passage by its largest absolute component and round to signed integers. Search normalizes scores in blocks for cosine similarity. Close matches can swap positions and decoding can add CPU time. Compare representative queries if exact ordering matters. The `context --budget` rule applies to all formats.
 
 ## Ranked passage search
 
@@ -69,7 +83,7 @@ corpus search --out ../corpus --mode bm25 "유전 알고리즘" --expand "geneti
 - `--mode bm25` ranks passages matching any query term. It normalizes Unicode and case, splits Hangul into overlapping syllable pairs and indexes other words and numbers. This helps match variations such as `연구계획서` and `연구 계획서`. Add related terms with repeated `--expand` options. Translation and synonym inference are manual.
 - As of v0.2.1 the top 32 BM25 candidates receive a proximity boost when all distinct query tokens occur together, in any order. Shorter spans earn a larger boost. This includes terms supplied via `--expand`. Partial matches keep their BM25 score. The candidate pool stays fixed when you change `--limit`.
 - Each result includes a `score` (higher ranks first), `snippet`, original `source`, `location` when available, `evidence`, and the Markdown body range `body_line` through `end_line`. Scores are relative to one query, not probabilities. Passages cover at most 900 characters with 100 characters of overlap within a section. Page, slide, OCR and transcript boundaries stay separate. A source can contribute multiple hits.
-- `build` creates a private `SEARCH.sqlite3` containing text and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the returned Markdown files. Run `verify` for a full audit.
+- `build` creates a private `SEARCH.sqlite3` with passage offsets, citation metadata and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the Markdown files it reads. Run `verify` for a full audit.
 - Existing v0.2.0 indexes get the new ranking immediately. Repeat the original `build` command once to add a SQLite index for faster passage length statistics. Older v0.1.3 corpora work in memory until you rebuild and can require substantial memory.
 
 ### Group similar documents and select an edition

@@ -1,12 +1,15 @@
 """Local passage retrieval with shared citation and evidence rules for both search modes."""
 
+import hashlib
 import heapq
 import math
 import re
 import sqlite3
+import stat
 import unicodedata
 from collections import Counter, defaultdict
 from contextlib import closing
+from functools import lru_cache, partial
 from pathlib import Path
 
 if __package__:
@@ -36,15 +39,32 @@ def tokens(text):
             yield word
 
 
-def segments(root, row):
+def md_name(source):
+    return "files/" + hashlib.sha256(source.encode()).hexdigest()[:32] + ".md"
+
+
+def linked(path):
+    return path.is_symlink() or bool(
+        getattr(path.lstat(), "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def body_lines(raw):
+    text = raw.decode().replace("\r\n", "\n").replace("\r", "\n")
+    return text.split("\n---\n", 1)[1].splitlines()
+
+
+def segments(root, row, body=None):
     """Yield contiguous body segments. Never bridge a page or evidence boundary."""
     if row["status"] in EXCLUDED:
         return
     restricted = row["status"] in REVIEW or row["category"] in {"third_party", "build_or_binary"}
-    body = (root / row["corpus_md"]).read_text(encoding="utf-8").split("\n---\n", 1)[1]
+    if body is None:
+        body = body_lines((root / row["corpus_md"]).read_bytes())
     location, evidence = None, "extracted"
     start, lines = 4, []
-    for number, line in enumerate(body.splitlines()[3:], 4):
+    for number, line in enumerate(body[3:], 4):
         marker = LOCATION.match(line) if row["category"] == "document" else None
         if not marker and not line.startswith(
             ("<!-- ocr:", "<!-- transcript:", "<!-- /ocr", "<!-- /transcript")
@@ -91,7 +111,7 @@ def literal(root, rows, query, include_all, limit):
                         return
 
 
-def windows(lines, first):
+def windows(lines, first, *, offsets=False):
     """Bound even a single long line. Count original body lines before trimming."""
     text = "\n".join(lines)
     offset = 0
@@ -107,8 +127,10 @@ def windows(lines, first):
         piece = text[offset:end]
         trimmed = piece.strip()
         if trimmed:
-            start = first + piece[: len(piece) - len(piece.lstrip())].count("\n")
-            yield start, start + trimmed.count("\n"), trimmed
+            leading = len(piece) - len(piece.lstrip())
+            start = first + piece.count("\n", 0, leading)
+            window = (start, start + trimmed.count("\n"), trimmed)
+            yield (*window, offset + leading) if offsets else window
         if end == len(text):
             break
         new_offset = end - OVERLAP
@@ -118,10 +140,16 @@ def windows(lines, first):
 
 def populate(db, root, rows):
     db.executescript("""
-        CREATE TABLE passages(
-            id INTEGER PRIMARY KEY, source TEXT, status TEXT, location TEXT, evidence TEXT,
-            body_line INTEGER, end_line INTEGER, snippet TEXT, size INTEGER, hidden INTEGER
+        CREATE TABLE documents(id INTEGER PRIMARY KEY, source TEXT, status TEXT, digest BLOB);
+        CREATE TABLE spans(
+            id INTEGER PRIMARY KEY, doc INTEGER, location TEXT, evidence TEXT,
+            body_line INTEGER, end_line INTEGER, pos INTEGER, chars INTEGER,
+            size INTEGER, hidden INTEGER
         );
+        CREATE VIEW passages AS SELECT s.*,
+            (SELECT source FROM documents WHERE id=s.doc) AS source,
+            (SELECT status FROM documents WHERE id=s.doc) AS status
+            FROM spans s;
         CREATE TABLE postings(
             term TEXT, passage INTEGER, tf INTEGER, PRIMARY KEY(term,passage)
         ) WITHOUT ROWID;
@@ -132,8 +160,20 @@ def populate(db, root, rows):
     """)
     count = 0
     for row in rows:
+        if row["status"] in EXCLUDED:
+            continue
+        raw = (root / row["corpus_md"]).read_bytes()
+        body = body_lines(raw)
+        doc = db.execute(
+            "INSERT INTO documents(source,status,digest) VALUES(?,?,?)",
+            (row["source"], row["status"], hashlib.sha256(raw).digest()),
+        ).lastrowid
+        # Positions refer to Unicode characters after normalizing line endings.
+        positions = [0]
+        for line in body:
+            positions.append(positions[-1] + len(line) + 1)
         parts = []
-        for location, evidence, start, lines, hidden in segments(root, row):
+        for location, evidence, start, lines, hidden in segments(root, row, body):
             # The verbatim extractor surrounds plain text with a Markdown code fence.
             # Do not rank its generated language label or include it in the citation.
             if (
@@ -144,23 +184,23 @@ def populate(db, root, rows):
             ):
                 lines = lines[1:-1]
                 start += 1
-            for first, last, snippet in windows(lines, start):
+            for first, last, snippet, offset in windows(lines, start, offsets=True):
                 tf = Counter(tokens(snippet))
                 if not tf:
                     continue
                 count += 1
                 parts.append((snippet, hidden))
                 db.execute(
-                    "INSERT INTO passages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO spans VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
                         count,
-                        row["source"],
-                        row["status"],
+                        doc,
                         location,
                         evidence,
                         first,
                         last,
-                        snippet,
+                        positions[start - 1] + offset,
+                        len(snippet),
                         sum(tf.values()),
                         hidden,
                     ),
@@ -171,7 +211,7 @@ def populate(db, root, rows):
                 )
         editions.store(db, row["source"], parts)
     # Cover the length statistics query without scanning large passage bodies.
-    db.execute("CREATE INDEX passage_lengths ON passages(hidden, size)")
+    db.execute("CREATE INDEX passage_lengths ON spans(hidden, size)")
     db.commit()
     return count
 
@@ -196,7 +236,53 @@ def proximity(snippet, terms):
     return len(terms) / shortest
 
 
-def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
+class Reader:
+    """Resolve a small working set of verified Markdown bodies per search or build."""
+
+    def __init__(self, db, root=None):
+        self.db = db
+        self.legacy = any(col[1] == "snippet" for col in db.execute("PRAGMA table_info(passages)"))
+        root = root or Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+        self.body = lru_cache(maxsize=8)(partial(self._body, db, root))
+
+    @staticmethod
+    def _body(db, root, doc):
+        source, digest = db.execute(
+            "SELECT source,digest FROM documents WHERE id=?", (doc,)
+        ).fetchone()
+        path = root / md_name(source)
+        if not path.is_file() or linked(path.parent) or linked(path):
+            raise ValueError(f"Output changed: {path.name}")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).digest() != digest:
+            raise ValueError(f"Output changed: {path.name}")
+        return "\n".join(body_lines(raw))
+
+    def all_texts(self):
+        if self.legacy:
+            yield from map(tuple, self.db.execute("SELECT id,snippet FROM passages ORDER BY id"))
+        else:
+            for i, doc, pos, chars in self.db.execute(
+                "SELECT id,doc,pos,chars FROM spans ORDER BY id"
+            ):
+                yield i, self.body(doc)[pos : pos + chars]
+
+    def hit(self, passage):
+        fields = "snippet" if self.legacy else "doc,pos,chars"
+        hit = dict(
+            self.db.execute(
+                f"""SELECT source,status,location,evidence,body_line,end_line,{fields}
+                FROM passages WHERE id=?""",
+                (passage,),
+            ).fetchone()
+        )
+        if not self.legacy:
+            pos = hit.pop("pos")
+            hit["snippet"] = self.body(hit.pop("doc"))[pos : pos + hit.pop("chars")]
+        return hit
+
+
+def ranked(db, query, include_all, limit, *, dedupe=False, edition=None, root=None):
     """BM25 followed by an order-independent proximity boost for complete matches."""
     terms = sorted(set(tokens(query)))
     if not terms:
@@ -215,6 +301,7 @@ def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
     ).fetchone()
     scores = defaultdict(float)
     sources = {}
+    complete = None
     extra = ", p.source" if dedupe or edition else ""
     for term in terms:
         matches = db.execute(
@@ -223,6 +310,13 @@ def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
             (term, include_all),
         ).fetchall()
         df = len(matches)
+        # A partial match cannot earn a proximity boost. Skip opening its
+        # Markdown unless it survives into the final results.
+        if len(terms) > 1:
+            if complete is None:
+                complete = {m[0] for m in matches}
+            elif complete:
+                complete.intersection_update(m[0] for m in matches)
         idf = math.log1p((count - df + 0.5) / (df + 0.5))
         for match in matches:
             passage, tf, size = match[:3]
@@ -246,29 +340,41 @@ def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
         if dedupe
         else heapq.nsmallest(max(limit, depth), scores, key=order)
     )
-    if depth:
+    reader = Reader(db, root)
+    if depth and complete:
         query_terms = set(terms)
         for passage in candidates[:depth]:
-            row = db.execute("SELECT snippet FROM passages WHERE id=?", (passage,)).fetchone()
-            snippet = row[0]
+            if passage not in complete:
+                continue
+            snippet = reader.hit(passage)["snippet"]
             scores[passage] *= 1 + PROXIMITY_WEIGHT * proximity(snippet, query_terms)
         candidates[:depth] = sorted(candidates[:depth], key=order)
 
-    yield from results(db, candidates, scores, sources, include_all, limit, dedupe, edition)
+    yield from results(
+        db, candidates, scores, sources, include_all, limit, dedupe, edition, reader=reader
+    )
 
 
 def results(
-    db, candidates, scores, sources, include_all, limit, dedupe, edition, *, query_indices=None
+    db,
+    candidates,
+    scores,
+    sources,
+    include_all,
+    limit,
+    dedupe,
+    edition,
+    *,
+    query_indices=None,
+    reader=None,
 ):
     """Resolve the same citation fields and document groups in either ranked mode."""
 
+    reader = reader or Reader(db)
+
     def hit(passage):
-        row = db.execute(
-            """SELECT source,status,location,evidence,body_line,end_line,snippet
-               FROM passages WHERE id=?""",
-            (passage,),
-        ).fetchone()
-        result = {**dict(row), "score": round(float(scores[passage]), 8)}
+        result = reader.hit(passage)
+        result["score"] = round(float(scores[passage]), 8)
         if query_indices is not None:
             result["query_index"] = query_indices[passage]
         if dedupe or edition:
@@ -297,6 +403,8 @@ def bm25(root, query, include_all, limit, legacy_rows=None, *, dedupe=False, edi
             db.row_factory = sqlite3.Row
             if legacy_rows is not None:
                 populate(db, root, legacy_rows)
-            yield from ranked(db, query, include_all, limit, dedupe=dedupe, edition=edition)
+            yield from ranked(
+                db, query, include_all, limit, dedupe=dedupe, edition=edition, root=root
+            )
     except sqlite3.DatabaseError as exc:
         raise ValueError("Invalid search index. Rebuild the corpus") from exc

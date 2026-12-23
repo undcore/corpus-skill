@@ -86,6 +86,48 @@ class SemanticTests(unittest.TestCase):
         self.assertFalse((self.out / semantic.VECTORS).exists())
         self.assertTrue(self.run_cli("search", "sunset", "--mode", "bm25"))
 
+    def test_format_migration_reuse_and_precision(self):
+        model = ("--model", str(self.model))
+        with self.assertRaisesRegex(ValueError, "--vector-format"):
+            self.build("--vector-format", "int8")
+        self.build(*model, "--vector-format", "float32")
+        state = self.out / corpus.STATE
+        meta = json.loads(state.read_text(encoding="utf8"))
+        del meta["vector_format"]
+        state.write_text(json.dumps(meta), encoding="utf8")
+        self.assertEqual(self.search()[0]["source"], "b_v2.txt")
+        for fmt, width, encoded in [
+            ("int16", 2, 0),
+            ("int8", 1, 2),
+            ("float32", 4, 2),
+            ("int8", 1, 0),
+        ]:
+            options = [] if fmt == "int16" else ["--vector-format", fmt]
+            report = self.build(*model, *options)
+            self.assertEqual((report["vector_format"], report["encoded"]), (fmt, encoded))
+            path = self.out / semantic.FORMATS[fmt]
+            self.assertEqual(list(self.out.glob("VECTORS.*")), [path])
+            self.assertEqual(path.stat().st_size, 2 * semantic.DIM * width)
+            self.assertEqual(self.build(*model)["vector_format"], fmt)
+            self.assertEqual(self.search()[0]["source"], "b_v2.txt")
+        with self.assertRaisesRegex(ValueError, "--vector-format"):
+            self.build("--drop-vectors", "--vector-format", "int8")
+
+    def test_quantized_cosine_rescales_signed_rows_across_blocks(self):
+        np = semantic.numpy()
+        rng = np.random.default_rng(23)
+        rows = rng.standard_normal((2051, semantic.DIM)).astype("<f4")
+        rows /= np.linalg.norm(rows, axis=1, keepdims=True)
+        q = rows[[0, 2050]]
+        for dtype, tolerance in [("<i2", 0.00002), ("i1", 0.003)]:
+            codes = semantic.quantize(rows, np.dtype(dtype))
+            scores = semantic.similarities(codes, q)
+            np.testing.assert_allclose(scores, rows @ q.T, atol=tolerance)
+            np.testing.assert_array_equal(scores.argmax(axis=0), [0, 2050])
+            codes[-1] = 0
+            with self.assertRaisesRegex(ValueError, "Invalid vector"):
+                semantic.similarities(codes, q)
+
     def test_privacy_grouping_and_integrity(self):
         (self.src / "vendor").mkdir()
         self.note("vendor/extra.txt", "arrival hidden")

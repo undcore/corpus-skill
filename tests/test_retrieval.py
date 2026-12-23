@@ -44,6 +44,55 @@ class RetrievalTests(unittest.TestCase):
     def note(self, name, value):
         (self.src / name).write_text(value, encoding="utf-8")
 
+    def test_compact_offsets_across_unicode_and_line_endings(self):
+        source = "mixed.txt"
+        (self.out / "files").mkdir(parents=True)
+        path = self.out / c.md_name(source)
+        lines = ["   ", "  alpha 시작", "한글💡" * 720, "next line  ", "tail"]
+        path.write_bytes(
+            (
+                "---\r\nkey: val\r\n---\r\nheader\r\n\r\n###\r\n<!-- page 3 -->\r\n"
+                + "\r\n".join(lines[:-1])
+                + "\u2028"
+                + lines[-1]
+            ).encode()
+        )
+        row = dict(
+            source=source,
+            status="ok",
+            category="document",
+            parser="test",
+            corpus_md=c.md_name(source),
+        )
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        expected = list(r.windows(lines, 5))
+        self.assertEqual(r.populate(db, self.out, [row]), len(expected))
+        self.assertNotIn("snippet", [x[1] for x in db.execute("PRAGMA table_info(passages)")])
+        reader = r.Reader(db, self.out)
+        self.assertEqual(list(reader.all_texts()), [(i, w[2]) for i, w in enumerate(expected, 1)])
+        for i, w in enumerate(expected, 1):
+            h = reader.hit(i)
+            self.assertEqual((h["body_line"], h["end_line"], h["snippet"]), w)
+            self.assertEqual(h["location"], "page 3")
+        path.write_bytes(b"edited")
+        with self.assertRaisesRegex(ValueError, "Output changed"):
+            r.Reader(db, self.out).hit(1)
+
+    def test_legacy_embedded_passage(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE passages(id,source,status,location,evidence,body_line,end_line,snippet,size,hidden);
+            INSERT INTO passages VALUES(1,'old.txt','ok',NULL,'extracted',5,5,'old memo',2,0);
+            CREATE TABLE postings(term,passage,tf);
+            INSERT INTO postings VALUES('old',1,1),('memo',1,1);
+        """)
+        self.assertEqual(list(r.Reader(db).all_texts()), [(1, "old memo")])
+        self.assertEqual(list(r.ranked(db, "memo old", False, 5))[0]["snippet"], "old memo")
+
     def test_bm25_math_and_stable_ties(self):
         for key in ("b", "a"):
             self.note(key, "quartz quartz rose " + key)
