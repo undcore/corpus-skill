@@ -46,6 +46,20 @@ python scripts/corpus.py search --out ../corpus --mode bm25 "유전 알고리즘
 - `build` creates a private `SEARCH.sqlite3` containing text and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the returned Markdown files. Run `verify` for a full audit.
 - Existing v0.2.0 indexes get the new ranking immediately. Repeat the original `build` command once to add a SQLite index for faster passage length statistics. Older v0.1.3 corpora work in memory until you rebuild and can require substantial memory.
 
+### Group similar documents and select an edition
+
+```sh
+python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --dedupe --limit 5
+python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --edition v2
+python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --edition "reports/budget_v2_final.pdf"
+```
+
+For a v0.2.0 or v0.2.1 disk index, repeat the original `build` command once before using `--dedupe`. Ordinary search and edition filtering work immediately. Both options require BM25, work together and leave the original files untouched.
+
+- `--dedupe` selects the highest-scoring passage per file, then groups similar documents. The highest-ranked file represents the group. `--limit` counts representatives. Each entry in `alternates` retains its own source, passage, location and estimated `similarity` to the representative. Inspect these entries or search without grouping to find other passages.
+- Grouping estimates Jaccard similarity using up to 256 sampled five-word sequences per document. Both the length ratio and similarity must reach 0.8. With fewer than 40 comparable sequences, only identical whitespace-normalized passage content qualifies. Separate reports using a common template can look alike. Check figures and quotations against the specific edition.
+- `--edition` selects a single value from `edition_labels` or an exact indexed relative source path. For example, `budget_v2_final_250402.pdf` yields `v2`, `final` and `2025-04-02`. Two-digit years are interpreted as 20xx. Filename hints cannot establish recency or publication status. For byte-identical copies, search the canonical path listed in the manifest's `duplicate_of` field.
+
 ### Measure retrieval
 
 From the repository root run `python tools/benchmark_search.py --details`. On 16 synthetic notes and 20 queries, literal search returned the labeled source first 6 times and BM25 18 times. The examples emphasize spacing and reordered words. Neither method resolved two queries requiring synonyms or translation. These numbers describe this fixture only.

@@ -344,7 +344,7 @@ def build(args, src, out, meta, old):
                     raise ValueError("Review image mismatch")
         summary = reports(stage, rows, skipped)
         index = retrieval.INDEX
-        index_code = p.sha256_of(Path(retrieval.__file__))
+        index_code = [p.sha256_of(Path(m.__file__)) for m in (retrieval, retrieval.editions)]
         if (
             index_code == meta.get("index_code")
             and index in meta["outputs"]
@@ -430,9 +430,19 @@ def search(args, out):
         else:
             legacy_rows = load(out)[1].values()
         query = " ".join([args.query, *args.expand])
-        hits = list(retrieval.bm25(out, query, args.all, args.limit, legacy_rows))
+        hits = list(
+            retrieval.bm25(
+                out,
+                query,
+                args.all,
+                args.limit,
+                legacy_rows,
+                dedupe=args.dedupe,
+                edition=args.edition,
+            )
+        )
         checked = set()
-        for hit in hits:
+        for hit in (item for leader in hits for item in (leader, *leader.get("alternates", []))):
             name = md_name(hit["source"])
             if name not in checked:
                 check_output(out, name, expected)
@@ -496,6 +506,14 @@ def main(argv=None):
         help="Include review, partial and third-party text",
     )
     find.add_argument("--limit", type=int, default=20)
+    find.add_argument(
+        "--dedupe",
+        action="store_true",
+        help="Group similar BM25 documents and retain alternate citations",
+    )
+    find.add_argument(
+        "--edition", help="Filter BM25 by a filename label or exact relative source path"
+    )
     args = cli.parse_args(argv)
     if args.command == "doctor":
         print(dump(tools()))
@@ -506,6 +524,10 @@ def main(argv=None):
             cli.error("Provide a non-empty query and positive limit")
         if args.expand and args.mode != "bm25":
             cli.error("--expand requires --mode bm25")
+        if (args.dedupe or args.edition is not None) and args.mode != "bm25":
+            cli.error("--dedupe and --edition require --mode bm25")
+        if args.edition is not None and not args.edition.strip():
+            cli.error("Provide a non-empty edition")
         return search(args, out)
     src = args.src.resolve()
     if not src.is_dir() or src.is_relative_to(out) or out.is_relative_to(src):

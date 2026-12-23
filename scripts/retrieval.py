@@ -9,6 +9,11 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
+if __package__:
+    from . import editions
+else:
+    import editions
+
 INDEX = "SEARCH.sqlite3"
 EXCLUDED = {"failed", "binary", "metadata_only", "duplicate", "unsupported"}
 REVIEW = {"failed", "unsupported", "needs_ocr", "needs_review", "partial"}
@@ -120,9 +125,14 @@ def populate(db, root, rows):
         CREATE TABLE postings(
             term TEXT, passage INTEGER, tf INTEGER, PRIMARY KEY(term,passage)
         ) WITHOUT ROWID;
+        CREATE TABLE sketches(
+            source TEXT, scope INTEGER, size INTEGER, digest BLOB, sample BLOB,
+            PRIMARY KEY(source,scope)
+        ) WITHOUT ROWID;
     """)
     count = 0
     for row in rows:
+        parts = []
         for location, evidence, start, lines, hidden in segments(root, row):
             # The verbatim extractor surrounds plain text with a Markdown code fence.
             # Do not rank its generated language label or include it in the citation.
@@ -139,6 +149,7 @@ def populate(db, root, rows):
                 if not tf:
                     continue
                 count += 1
+                parts.append((snippet, hidden))
                 db.execute(
                     "INSERT INTO passages VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
@@ -158,6 +169,7 @@ def populate(db, root, rows):
                     "INSERT INTO postings VALUES(?,?,?)",
                     ((term, count, freq) for term, freq in tf.items()),
                 )
+        editions.store(db, row["source"], parts)
     # Cover the length statistics query without scanning large passage bodies.
     db.execute("CREATE INDEX passage_lengths ON passages(hidden, size)")
     db.commit()
@@ -184,28 +196,44 @@ def proximity(snippet, terms):
     return len(terms) / shortest
 
 
-def ranked(db, query, include_all, limit):
+def ranked(db, query, include_all, limit, *, dedupe=False, edition=None):
     """BM25 followed by an order-independent proximity boost for complete matches."""
     terms = sorted(set(tokens(query)))
     if not terms:
         raise ValueError("BM25 requires a word or number. Use literal mode for punctuation")
     if len(terms) > 256:
         raise ValueError("Use at most 256 distinct BM25 terms")
+    if (
+        dedupe
+        and not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sketches'"
+        ).fetchone()
+    ):
+        raise ValueError("Repeat build with your original options to enable --dedupe")
     count, average = db.execute(
         "SELECT count(*), avg(size) FROM passages WHERE hidden <= ?", (include_all,)
     ).fetchone()
     scores = defaultdict(float)
+    sources = {}
+    extra = ", p.source" if dedupe or edition else ""
     for term in terms:
         matches = db.execute(
-            """SELECT p.id, f.tf, p.size FROM postings f JOIN passages p ON p.id=f.passage
+            f"""SELECT p.id, f.tf, p.size{extra} FROM postings f JOIN passages p ON p.id=f.passage
                WHERE f.term=? AND p.hidden <= ?""",
             (term, include_all),
         ).fetchall()
         df = len(matches)
         idf = math.log1p((count - df + 0.5) / (df + 0.5))
-        for passage, tf, size in matches:
+        for match in matches:
+            passage, tf, size = match[:3]
+            if extra:
+                sources[passage] = match[3]
             length_norm = 1 - B + B * size / average
             scores[passage] += idf * tf * (K1 + 1) / (tf + K1 * length_norm)
+
+    if edition:
+        allowed = {s for s in set(sources.values()) if editions.matches(s, edition)}
+        scores = {i: score for i, score in scores.items() if sources[i] in allowed}
 
     def order(i):
         return -scores[i], i
@@ -213,7 +241,11 @@ def ranked(db, query, include_all, limit):
     # A fixed candidate pool keeps the top results stable across different limits.
     # Boosts are nonnegative, so the untouched tail cannot overtake the pool.
     depth = RERANK_DEPTH if len(terms) > 1 else 0
-    candidates = heapq.nsmallest(max(limit, depth), scores, key=order)
+    candidates = (
+        sorted(scores, key=order)
+        if dedupe
+        else heapq.nsmallest(max(limit, depth), scores, key=order)
+    )
     if depth:
         query_terms = set(terms)
         for passage in candidates[:depth]:
@@ -222,16 +254,28 @@ def ranked(db, query, include_all, limit):
             scores[passage] *= 1 + PROXIMITY_WEIGHT * proximity(snippet, query_terms)
         candidates[:depth] = sorted(candidates[:depth], key=order)
 
-    for passage in candidates[:limit]:
+    def hit(passage):
         row = db.execute(
             """SELECT source,status,location,evidence,body_line,end_line,snippet
                FROM passages WHERE id=?""",
             (passage,),
         ).fetchone()
-        yield {**dict(row), "score": round(scores[passage], 8)}
+        result = {**dict(row), "score": round(scores[passage], 8)}
+        if dedupe or edition:
+            result["edition_labels"] = editions.labels(result["source"])
+        return result
+
+    if dedupe:
+        best = {}
+        for passage in candidates:
+            best.setdefault(sources[passage], passage)
+        yield from editions.group(db, best, hit, include_all, limit)
+    else:
+        for passage in candidates[:limit]:
+            yield hit(passage)
 
 
-def bm25(root, query, include_all, limit, legacy_rows=None):
+def bm25(root, query, include_all, limit, legacy_rows=None, *, dedupe=False, edition=None):
     # Read old corpora without rewriting their state. The next build persists the index.
     uri = (
         ":memory:"
@@ -243,6 +287,6 @@ def bm25(root, query, include_all, limit, legacy_rows=None):
             db.row_factory = sqlite3.Row
             if legacy_rows is not None:
                 populate(db, root, legacy_rows)
-            yield from ranked(db, query, include_all, limit)
+            yield from ranked(db, query, include_all, limit, dedupe=dedupe, edition=edition)
     except sqlite3.DatabaseError as exc:
         raise ValueError("Invalid search index. Rebuild the corpus") from exc

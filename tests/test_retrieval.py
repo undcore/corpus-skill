@@ -64,6 +64,72 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(hit["snippet"], "print('안녕하세요')")
         self.assertEqual((hit["body_line"], hit["end_line"]), (5, 5))
 
+    def test_group_similar_documents_before_limit_and_keep_citations(self):
+        base = " ".join(f"test{i}" for i in range(150))
+        self.note("report_v1.txt", "calibration " + base)
+        self.note("report_v2.txt", "calibration " + base.replace("test82 ", "changed "))
+        self.note("other.txt", "calibration " + " ".join(f"other{i}" for i in range(200)))
+        self.call("build")
+        hits = self.ranked("calibration", "--dedupe", "--limit", "2")
+        self.assertEqual(len(hits), 2)
+        leader = next(h for h in hits if h["alternates"])
+        self.assertEqual(len(leader["alternates"]), 1)
+        alt = leader["alternates"][0]
+        self.assertEqual({leader["source"], alt["source"]}, {"report_v1.txt", "report_v2.txt"})
+        self.assertGreaterEqual(alt["similarity"], 0.8)
+        self.assertEqual(alt["corpus_md"], c.md_name(alt["source"]))
+        self.assertIn("calibration", alt["snippet"])
+        self.assertEqual(hits[:1], self.ranked("calibration", "--dedupe", "--limit", "1"))
+        self.assertNotIn("alternates", self.ranked("calibration")[0])
+        (self.out / alt["corpus_md"]).write_text("changed", encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "Output changed"):
+            self.ranked("calibration", "--dedupe")
+
+    def test_edition_filter_precedes_limit_and_handles_dates(self):
+        self.note("report_v10_FINAL.txt", "blue blue")
+        self.note("report_v1_초안_250402.txt", "blue sky")
+        self.note("report_v1.2_20250230.txt", "blue cloud")
+        self.call("build")
+        draft = self.ranked("blue", "--edition", "V1", "--limit", "1")[0]
+        self.assertEqual(draft["edition_labels"], ["v1", "초안", "2025-04-02"])
+        for tag in ("초안", "2025-04-02", draft["source"]):
+            self.assertEqual(self.ranked("blue", "--edition", tag), [draft])
+        self.assertEqual(
+            self.ranked("blue", "--edition", "final")[0]["edition_labels"], ["v10", "final"]
+        )
+        self.assertEqual(self.ranked("blue", "--edition", "v1.2")[0]["edition_labels"], ["v1.2"])
+        self.assertFalse(self.ranked("blue", "--edition", "v2"))
+        self.assertEqual(self.ranked("blue", "--dedupe", "--edition", "v1")[0]["alternates"], [])
+
+    def test_short_numeric_changes_and_hidden_text(self):
+        self.note("a.txt", "approved budget 30")
+        self.note("b.txt", "approved budget 31")
+        self.note("c.txt", "approved  budget 30")
+        (self.src / "vendor").mkdir()
+        self.note("vendor/d_final.txt", "approved  budget  30")
+        self.call("build")
+        hits = self.ranked("budget", "--dedupe")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(sum(len(h["alternates"]) for h in hits), 1)
+        self.assertFalse(self.ranked("budget", "--edition", "final"))
+        self.assertEqual(len(self.ranked("budget", "--edition", "final", "--all")), 1)
+        self.assertEqual(
+            sum(len(h["alternates"]) for h in self.ranked("budget", "--dedupe", "--all")), 2
+        )
+
+    def test_existing_index_supports_filter_and_requests_rebuild_for_grouping(self):
+        self.note("note_v3", "alpha")
+        self.call("build")
+        db = sqlite3.connect(self.out / r.INDEX)
+        try:
+            db.execute("DROP TABLE sketches")
+            db.commit()
+        finally:
+            db.close()
+        self.assertEqual(len(list(r.bm25(self.out, "alpha", False, 2, edition="v3"))), 1)
+        with self.assertRaisesRegex(ValueError, "Repeat build"):
+            list(r.bm25(self.out, "alpha", False, 2, dedupe=True))
+
     def test_shortest_span_ignores_order_and_requires_every_term(self):
         terms = {"blue", "red", "green"}
         self.assertEqual(r.proximity("red blue red", terms), 0)

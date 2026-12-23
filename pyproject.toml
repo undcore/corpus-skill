@@ -8,7 +8,7 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.2.1"
+version = "0.2.2"
 description = "Build, verify and search local Markdown passages with Korean-aware BM25"
 readme = "README.md"
 license = "MIT"

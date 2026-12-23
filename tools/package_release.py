@@ -24,6 +24,7 @@ SKILL = (
     "agents/openai.yaml",
     "scripts/__init__.py",
     "scripts/corpus.py",
+    "scripts/editions.py",
     "scripts/parsers.py",
     "scripts/retrieval.py",
     "pyproject.toml",
@@ -107,6 +108,12 @@ def build_skill(path):
         require(run("search", "일정")["source"] == "example.txt", "Skill search failed")
         hit = run("search", "--mode", "bm25", "확정된 회의일정")
         require(hit["source"] == "example.txt" and hit["score"] > 0, "BM25 search failed")
+        (notes / "example_v2.txt").write_text("회의  일정 확정", encoding="utf-8")
+        run("build", "--src", "notes")
+        grouped = run("search", "--mode", "bm25", "회의", "--dedupe")
+        require(len(grouped["alternates"]) == 1, "Document grouping failed")
+        filtered = run("search", "--mode", "bm25", "회의", "--edition", "v2")
+        require(filtered["source"] == "example_v2.txt", "Edition selection failed")
 
 
 def main():
