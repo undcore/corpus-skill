@@ -327,6 +327,7 @@ def search(
     expand=(),
     fmt=DEFAULT_FORMAT,
     hybrid=False,
+    encoder=None,
 ):
     np = numpy()
     path = root / FORMATS[fmt]
@@ -340,7 +341,9 @@ def search(
             if not count:
                 return []
             matrix = np.memmap(path, dtype=dtype, mode="r", shape=(count, DIM))
-            vector = Encoder(model).encode([query, *expand], query=True)
+            if encoder is None:
+                encoder = Encoder(model)
+            vector = encoder.encode([query, *expand], query=True)
             return rank(
                 db,
                 matrix,

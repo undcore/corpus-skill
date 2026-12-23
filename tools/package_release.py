@@ -29,6 +29,7 @@ SKILL = (
     "scripts/parsers.py",
     "scripts/retrieval.py",
     "scripts/semantic.py",
+    "scripts/service.py",
     "pyproject.toml",
 )
 

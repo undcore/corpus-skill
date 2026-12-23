@@ -16,13 +16,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import context, retrieval, semantic
+    from . import context, retrieval, semantic, service
     from . import parsers as p
 else:
     import context
     import parsers as p
     import retrieval
     import semantic
+    import service
 
 DEFAULTS = """
 .* __pycache__ node_modules venv *.pem *.key *.p12 *.pfx *.kdbx *.jks *.keystore
@@ -457,7 +458,18 @@ def check_output(root, name, expected):
         raise ValueError(f"Output changed: {name}. Preserve edits and rebuild in an empty folder")
 
 
-def retrieve(args, out):
+def vector_format(meta):
+    fmt = semantic.stored_format(meta)
+    if (
+        retrieval.INDEX not in meta["outputs"]
+        or meta.get("embedding") != semantic.MODEL_ID
+        or not fmt
+    ):
+        raise ValueError("Run build with --model before semantic or hybrid search")
+    return fmt
+
+
+def retrieve(args, out, encoder=None):
     if args.mode == "literal":
         rows = load(out)[1].values()
         hits = retrieval.literal(out, rows, args.query, args.all, args.limit)
@@ -471,9 +483,7 @@ def retrieve(args, out):
             legacy_rows = load(out)[1].values()
         query = " ".join([args.query, *args.expand])
         if args.mode in {"semantic", "hybrid"}:
-            fmt = semantic.stored_format(meta)
-            if legacy_rows is not None or meta.get("embedding") != semantic.MODEL_ID or not fmt:
-                raise ValueError("Run build with --model before semantic or hybrid search")
+            fmt = vector_format(meta)
             check_output(out, semantic.FORMATS[fmt], expected)
             hits = semantic.search(
                 out,
@@ -486,6 +496,7 @@ def retrieve(args, out):
                 expand=args.expand,
                 fmt=fmt,
                 hybrid=args.mode == "hybrid",
+                encoder=encoder,
             )
         else:
             hits = list(
@@ -509,24 +520,38 @@ def retrieve(args, out):
     return hits
 
 
-def search(args, out):
+def query_output(args, out, encoder=None):
+    """Share evidence serialization and token counting with the persistent worker."""
     if args.command == "context":
         encoding, count = context.counter(args.encoding)
-        hits = retrieve(args, out)
+        hits = retrieve(args, out, encoder)
         query = " ".join([args.query, *args.expand])
         output, stats = context.pack(hits, query, args.mode, args.budget, count)
-        sys.stdout.write(output)
+        return (output,), dict(stats, encoding=encoding)
+    return (dump(hit) + "\n" for hit in retrieve(args, out, encoder)), None
+
+
+def search(args, out):
+    lines, stats = query_output(args, out)
+    sys.stdout.writelines(lines)
+    if stats is not None:
         if args.stats:
-            print(dump(dict(stats, encoding=encoding)), file=sys.stderr)
-        elif encoding == "bytes" and args.encoding == "auto":
+            print(dump(stats), file=sys.stderr)
+        elif stats["encoding"] == "bytes" and args.encoding == "auto":
             print(
                 "Using UTF-8 byte bound. Install the tokens extra and run corpus fetch-tokenizer for exact counts.",
                 file=sys.stderr,
             )
-    else:
-        for hit in retrieve(args, out):
-            print(dump(hit))
     return 0
+
+
+def serve(args, out):
+    meta = read_state(out)
+    fmt = vector_format(meta)
+    for name in (retrieval.INDEX, semantic.FORMATS[fmt]):
+        check_output(out, name, meta["outputs"])
+    encoder = semantic.Encoder(args.model.resolve())
+    return service.run(args, lambda request: query_output(request, out, encoder))
 
 
 def main(argv=None):
@@ -585,10 +610,9 @@ def main(argv=None):
     make.add_argument("--legacy-doc", action="store_true", help="Allow local LibreOffice for .doc")
     make.add_argument("--workers", type=int, default=4)
     make.add_argument("--force", action="store_true", help="Reparse all included sources")
-    find.add_argument("query")
     find.add_argument(
         "--mode",
-        choices=["literal", "bm25", "semantic", "hybrid"],
+        choices=service.MODES,
         help="Exact substring by line, BM25, semantic or hybrid ranking",
     )
     find.add_argument(
@@ -615,10 +639,9 @@ def main(argv=None):
     raw = sub.add_parser(
         "search", parents=[find], help="Retrieve raw JSON Lines (literal by default)"
     )
+    raw.add_argument("query")
     raw.add_argument("--out", type=Path, required=True)
-    compact = sub.add_parser(
-        "context", parents=[find], help="Pack cited passages into a token budget (BM25 by default)"
-    )
+    compact = argparse.ArgumentParser(add_help=False, parents=[find])
     compact.add_argument(
         "--out",
         type=Path,
@@ -637,7 +660,24 @@ def main(argv=None):
         default="auto",
         help="auto uses cached o200k_base or a UTF-8 byte upper bound",
     )
-    compact.add_argument(
+    one = sub.add_parser(
+        "context",
+        parents=[compact],
+        help="Pack cited passages into a token budget (BM25 by default)",
+    )
+    one.add_argument("query")
+    worker = sub.add_parser(
+        "serve",
+        parents=[compact],
+        help="Keep a local model loaded for stdin requests (hybrid by default)",
+        description="Read one JSON object per line and flush one JSON reply per request. Stop with EOF or Ctrl+C.",
+    )
+    worker.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Read plain questions and print context. Type /quit to exit.",
+    )
+    one.add_argument(
         "--stats", action="store_true", help="Report budget, usage and counting mode on stderr"
     )
     args = cli.parse_args(argv)
@@ -663,32 +703,20 @@ def main(argv=None):
         )
         return 0
     out = args.out.resolve()
-    if args.command in {"search", "context"}:
-        if args.command == "context" and args.budget < 1:
-            cli.error("Provide a positive --budget")
-        if args.mode is None:
-            args.mode = "bm25" if args.command == "context" else "literal"
-        if args.limit is None:
-            args.limit = 5 if args.command == "context" else 20
-        if args.limit < 1 or not args.query.strip():
-            cli.error("Provide a non-empty query and positive limit")
-        if args.expand and args.mode == "literal":
-            cli.error("--expand requires a ranked mode")
-        if args.mode in {"semantic", "hybrid"} and (
-            len(args.expand) > 7 or any(not x.strip() for x in args.expand)
-        ):
-            cli.error("Use at most seven non-empty semantic expansions")
-        if (args.dedupe or args.edition is not None) and args.mode == "literal":
-            cli.error("--dedupe and --edition require a ranked mode")
-        if args.mode in {"semantic", "hybrid"}:
+    if args.command in {"search", "context", "serve"}:
+        try:
+            service.validate(args)
+        except ValueError as exc:
+            cli.error(str(exc))
+        if args.command == "serve" or args.mode in {"semantic", "hybrid"}:
             if args.model is None and os.getenv("CORPUS_MODEL"):
                 args.model = Path(os.environ["CORPUS_MODEL"])
             if args.model is None:
-                cli.error("Supply --model or set CORPUS_MODEL for semantic search")
+                cli.error("Supply --model or set CORPUS_MODEL for vector search or serve")
         elif args.model is not None:
             cli.error("Search with --model requires --mode semantic or hybrid")
-        if args.edition is not None and not args.edition.strip():
-            cli.error("Provide a non-empty edition")
+        if args.command == "serve":
+            return serve(args, out)
         return search(args, out)
     src = args.src.resolve()
     if not src.is_dir() or src.is_relative_to(out) or out.is_relative_to(src):

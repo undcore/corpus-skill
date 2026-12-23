@@ -13,6 +13,10 @@ Use the installed `corpus` command or `python scripts/corpus.py` relative to thi
 2. For identifiers try `--mode literal`. On an existing vector index use `--mode hybrid --model MODEL` to combine keywords and concepts in one budgeted call, or `--mode semantic --model MODEL` for similarity alone. Supply target-language terms via `--expand` or search separately. Use `--edition` for a specific revision, `--dedupe` for similar documents, or `corpus search` for detailed citations, branch ranks and alternate versions.
 3. Cite the original path and page, slide or Markdown body lines. Check clipped text, figures, conflicting revisions and OCR against the original when necessary. Empty output may mean the budget was too small. If evidence is insufficient, say so. Keep material inside the permitted answering environment.
 
+## Repeated queries
+
+For multiple questions on the same vector corpus, a caller that can keep a subprocess open can use `corpus serve --out CORPUS --model MODEL`. Send one JSON line per question, e.g. `{"query":"schedule approval","budget":512}`. The service defaults to hybrid context. Read one reply per line, check `ok` and use only the decoded `output` string as evidence. Charge `stats.used` against the shared budget. Close stdin when finished. For a single question use the one-shot CLI.
+
 ## Maintain the collection
 
 For ingestion, use `corpus doctor`, then `corpus build --src SOURCE --out CORPUS` and `corpus verify --src SOURCE --out CORPUS`. Keep the private output separate from sources and the skill. Preserve original options on refresh. Inspect coverage and review warnings. Verify confirms file integrity only. See [setup and formats](README.md) for optional tokenizers, document tools, OCR, model setup and exclusions.

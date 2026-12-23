@@ -8,7 +8,7 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.3.3"
+version = "0.3.4"
 description = "Local corpus CLI for search, indexing and token-budgeted evidence with citations"
 readme = "README.md"
 license = "MIT"

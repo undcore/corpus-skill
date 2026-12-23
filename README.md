@@ -86,6 +86,48 @@ corpus search "schedule delay" --out ../corpus --mode hybrid --model ../e5 --exp
 - `search` reports a fusion `score` and one-based `bm25_rank` and `semantic_rank`. A null rank means that branch did not contribute. Scores are local to each query. With `--expand`, BM25 uses all terms together, while semantic search interleaves separate phrasings. `query_index` identifies the semantic phrasing when available.
 - `context` omits ranking metadata and clips around matching terms. When no terms match, it keeps the full passage if it fits. After emitting a complete match it skips passages that cover less than half the distinct terms, except the top semantic result. Use raw search to inspect every candidate. A high rank alone does not establish relevance.
 
+## Keep a model loaded for multiple questions
+
+For a sequence of queries, start one optional foreground service with a local E5 model and a vector corpus. It uses standard input and output, opens no network port and needs no additional packages beyond the existing semantic dependencies. Existing vector indexes work directly. There is no background installation or automatic startup.
+
+```sh
+corpus serve --out ../corpus --model ../e5 --interactive --budget 512
+```
+
+Wait for `Ready.`, then type one question per line. Each question returns cited context and separate usage stats. Type `/quit`, close stdin or press Ctrl+C to release the model. Each request is independent. The service retains the encoder, reads the current index on each request and applies the usual integrity checks. Refresh between requests. Restart to change the model or corpus. A separate `corpus context` process cannot reuse this worker. One-shot commands keep their existing defaults.
+
+### Calling the service from a script
+
+Run `corpus serve --out ../corpus --model ../e5` without `--interactive`. Keep stdin open, send one UTF-8 JSON object per line, flush and read one response line before sending the next. Startup status goes to stderr. For example, send these two lines in the same process.
+
+```jsonl
+{"query":"What changed in the schedule?","budget":512}
+{"command":"search","query":"deadline","mode":"semantic","limit":3}
+```
+
+- The default request is `context` with `hybrid` retrieval, five candidates and a 2,000-token budget. `search` returns detailed records with a default limit of 20. Startup flags set defaults. Requests can set `command`, `query`, `mode`, `limit`, `expand` (array), `edition`, `dedupe` and, for context, `budget` and `encoding`. Corpus, model and `--all` visibility are fixed at startup.
+- On success, `ok` is true and `output` is a string identical to the corresponding CLI output for the same options. **Pass only the decoded output string to the LLM.** The budget covers that string, including citations and line endings. The JSON wrapper and `stats` are outside the budget. Raw search has no budget and returns null stats.
+- A malformed request returns `{"ok":false,"error":"..."}` and the next line can still be processed. The input limit is 65,536 characters per line including the newline. Send EOF to finish. See [a Python client](#python-client) below.
+
+### Python client
+
+```python
+import json
+import subprocess
+
+with subprocess.Popen(
+    ["corpus", "serve", "--out", "../corpus", "--model", "../e5"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+) as worker:
+    for question in ["When is the deadline?", "Who approved the new deadline?"]:
+        print(json.dumps({"query": question, "budget": 512}), file=worker.stdin, flush=True)
+        reply = json.loads(worker.stdout.readline())
+        if not reply["ok"]:
+            raise RuntimeError(reply["error"])
+        print(reply["output"], end="")
+    worker.stdin.close()
+```
+
 ## Ranked passage search
 
 ```sh

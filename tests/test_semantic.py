@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import corpus
 import semantic
+import service
 
 
 class FakeEncoder:
@@ -241,6 +242,141 @@ class SemanticTests(unittest.TestCase):
         lexical = next(h for h in many if h["source"] == "z.txt")
         self.assertEqual(lexical["bm25_rank"], 1)
         self.assertIsNone(lexical["semantic_rank"])
+
+    def serve(self, stream, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("sys.stdin", stream), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = corpus.main(["serve", "--out", str(self.out), "--model", str(self.model), *args])
+        self.assertEqual(code, 0)
+        self.assertIn("Ready.", stderr.getvalue())
+        return stdout.getvalue(), stderr.getvalue()
+
+    def test_service_reuses_one_encoder_and_matches_cli(self):
+        self.build("--model", str(self.model))
+        before = corpus.inventory(self.out)
+        queries = [
+            dict(query="도착", budget=140),
+            dict(
+                query="arrival",
+                command="search",
+                mode="semantic",
+                dedupe=True,
+                expand=["departure"],
+            ),
+            dict(query="noon", mode="bm25", limit=1),
+            dict(query="leaving", mode="literal", command="search"),
+            dict(query="도착", budget=1),
+        ]
+        data = "".join(json.dumps(item) + "\n" for item in queries)
+        with patch.object(semantic, "Encoder", side_effect=FakeEncoder) as load:
+            output, _ = self.serve(io.StringIO(data), "--encoding", "bytes")
+        load.assert_called_once_with(self.model.resolve())
+        replies = [json.loads(x) for x in output.splitlines()]
+        self.assertEqual(len(replies), len(queries))
+        self.assertTrue(all(x["ok"] for x in replies))
+        self.assertEqual(
+            json.loads(replies[0]["output"]),
+            self.hybrid("도착", "--encoding", "bytes", "--budget", "140", command="context")[0],
+        )
+        self.assertEqual(len(replies[0]["output"].encode()), replies[0]["stats"]["used"])
+        self.assertIsNone(replies[1]["stats"])
+        self.assertEqual(
+            [json.loads(x) for x in replies[1]["output"].splitlines()],
+            self.run_cli(
+                "search",
+                "arrival",
+                "--mode",
+                "semantic",
+                "--model",
+                str(self.model),
+                "--dedupe",
+                "--expand",
+                "departure",
+            ),
+        )
+        self.assertEqual(json.loads(replies[2]["output"])["source"], "a.txt")
+        self.assertEqual(json.loads(replies[3]["output"])["source"], "a.txt")
+        self.assertEqual(replies[-1]["output"], "")
+        self.assertEqual(corpus.inventory(self.out), before)
+
+    def test_service_rejects_malformed_and_out_of_scope_requests(self):
+        (self.src / "vendor").mkdir()
+        self.note("vendor/other.txt", "secret arrival")
+        self.build("--model", str(self.model))
+        invalid = ["{", "null", "[]", "{}", "x" * (service.MAX_LINE + 20)]
+        invalid += [
+            json.dumps({"query": "arrival", **values})
+            for values in (
+                {"query": 123},
+                {"limit": False},
+                {"limit": 0},
+                {"budget": 0},
+                {"mode": "other"},
+                {"command": "build"},
+                {"model": "elsewhere"},
+                {"out": "elsewhere"},
+                {"all": True},
+                {"expand": [1]},
+                {"expand": ["a"] * 8},
+                {"mode": "literal", "dedupe": True},
+                {"edition": " "},
+                {"encoding": "other"},
+                {"command": "search", "budget": 100},
+                {"query": "\ud800"},
+            )
+        ]
+        valid = json.dumps(dict(command="search", query="arrival"))
+        output, _ = self.serve(io.StringIO("\n".join([*invalid, valid])))
+        replies = [json.loads(x) for x in output.splitlines()]
+        self.assertEqual(len(replies), len(invalid) + 1)
+        self.assertTrue(all(not item["ok"] for item in replies[:-1]))
+        self.assertTrue(replies[-1]["ok"])
+        self.assertNotIn("vendor", replies[-1]["output"])
+
+    def test_service_reopens_verified_index_after_changes(self):
+        self.build("--model", str(self.model))
+        path = self.out / semantic.VECTORS
+        original = path.read_bytes()
+
+        def requests():
+            yield '{"query":"arrival","command":"search"}\n'
+            path.write_bytes(bytes(len(original)))
+            yield '{"query":"arrival"}\n'
+            path.write_bytes(original)
+            self.note("c.txt", "new arrival")
+            self.build("--model", str(self.model), "--vector-format", "int8")
+            yield '{"query":"arrival","command":"search"}\n'
+            (self.out / corpus.md_name("c.txt")).write_bytes(b"changed")
+            yield '{"query":"arrival","command":"search"}\n'
+
+        gen = requests()
+
+        class Input:
+            def readline(self, size):
+                return next(gen, "")
+
+        output, _ = self.serve(Input())
+        first, bad, updated, edited = map(json.loads, output.splitlines())
+        self.assertNotIn("c.txt", first["output"])
+        self.assertIn("Output changed", bad["error"])
+        self.assertIn("c.txt", updated["output"])
+        self.assertIn("Output changed", edited["error"])
+
+    def test_service_interactive_quit_and_missing_vectors(self):
+        self.build()
+        with self.assertRaisesRegex(ValueError, "build with --model"):
+            self.serve(io.StringIO(""))
+        self.build("--model", str(self.model))
+        output, err = self.serve(
+            io.StringIO("\n도착\n/quit\nignored\n"),
+            "--interactive",
+            "--limit",
+            "1",
+            "--encoding",
+            "bytes",
+        )
+        self.assertEqual(json.loads(output)["source"], "b_v2.txt")
+        self.assertEqual(json.loads(err.splitlines()[-1])["used"], len(output.encode()))
 
     def test_empty_index(self):
         for item in self.src.iterdir():
