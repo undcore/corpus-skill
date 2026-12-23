@@ -17,9 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
+    from . import context, retrieval, semantic
     from . import parsers as p
-    from . import retrieval, semantic
 else:
+    import context
     import parsers as p
     import retrieval
     import semantic
@@ -456,7 +457,7 @@ def check_output(root, name, expected):
         raise ValueError(f"Output changed: {name}. Preserve edits and rebuild in an empty folder")
 
 
-def search(args, out):
+def retrieve(args, out):
     if args.mode == "literal":
         rows = load(out)[1].values()
         hits = retrieval.literal(out, rows, args.query, args.all, args.limit)
@@ -506,8 +507,26 @@ def search(args, out):
                 check_output(out, name, expected)
                 checked.add(name)
             hit["corpus_md"] = name
-    for hit in hits:
-        print(dump(hit))
+    return hits
+
+
+def search(args, out):
+    if args.command == "context":
+        encoding, count = context.counter(args.encoding)
+        hits = retrieve(args, out)
+        query = " ".join([args.query, *args.expand])
+        output, stats = context.pack(hits, query, args.mode, args.budget, count)
+        sys.stdout.write(output)
+        if args.stats:
+            print(dump(dict(stats, encoding=encoding)), file=sys.stderr)
+        elif encoding == "bytes" and args.encoding == "auto":
+            print(
+                "Using UTF-8 byte bound. Install the tokens extra and run corpus fetch-tokenizer for exact counts.",
+                file=sys.stderr,
+            )
+    else:
+        for hit in retrieve(args, out):
+            print(dump(hit))
     return 0
 
 
@@ -515,15 +534,17 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="List available optional tools and OCR languages")
+    vocab = sub.add_parser(
+        "fetch-tokenizer", help="Cache an optional token vocabulary for offline use"
+    )
+    vocab.add_argument("--encoding", choices=list(context.VOCABS), default="o200k_base")
     download = sub.add_parser(
         "fetch-model", help="Download and verify the pinned multilingual E5 model"
     )
     download.add_argument("--model", type=Path, required=True)
     make = sub.add_parser("build", help="Create or refresh a managed corpus")
     check = sub.add_parser("verify", help="Compare the source and output hashes")
-    find = sub.add_parser(
-        "search", help="Literal, BM25 or local semantic search returning JSON Lines"
-    )
+    find = argparse.ArgumentParser(add_help=False)
     vectors = make.add_mutually_exclusive_group()
     vectors.add_argument(
         "--model", type=Path, help="Build local multilingual E5 vectors with this model directory"
@@ -532,7 +553,7 @@ def main(argv=None):
         "--drop-vectors", action="store_true", help="Remove the optional vector index on refresh"
     )
     find.add_argument("--model", type=Path, help="Local E5 model directory for semantic search")
-    for cmd in (make, check, find):
+    for cmd in (make, check):
         cmd.add_argument("--out", type=Path, required=True)
     for cmd in (make, check):
         cmd.add_argument("--src", type=Path, required=True)
@@ -562,8 +583,7 @@ def main(argv=None):
     find.add_argument(
         "--mode",
         choices=["literal", "bm25", "semantic"],
-        default="literal",
-        help="Exact substring by line (default), BM25 or semantic ranking",
+        help="Exact substring by line, BM25 or semantic ranking",
     )
     find.add_argument(
         "--expand",
@@ -577,7 +597,7 @@ def main(argv=None):
         action="store_true",
         help="Include review, partial and third-party text",
     )
-    find.add_argument("--limit", type=int, default=20)
+    find.add_argument("--limit", type=int, help="Maximum number of retrieval candidates")
     find.add_argument(
         "--dedupe",
         action="store_true",
@@ -586,7 +606,39 @@ def main(argv=None):
     find.add_argument(
         "--edition", help="Filter ranked results by a filename label or exact relative source path"
     )
+    raw = sub.add_parser(
+        "search", parents=[find], help="Retrieve raw JSON Lines (literal by default)"
+    )
+    raw.add_argument("--out", type=Path, required=True)
+    compact = sub.add_parser(
+        "context", parents=[find], help="Pack cited passages into a token budget (BM25 by default)"
+    )
+    compact.add_argument(
+        "--out",
+        type=Path,
+        default=Path(os.getenv("CORPUS_OUT", "./corpus")),
+        help="Corpus directory (CORPUS_OUT or ./corpus)",
+    )
+    compact.add_argument(
+        "--budget",
+        type=int,
+        default=2000,
+        help="Maximum output tokens including citations (default 2000)",
+    )
+    compact.add_argument(
+        "--encoding",
+        choices=["auto", *context.VOCABS, "bytes"],
+        default="auto",
+        help="auto uses cached o200k_base or a UTF-8 byte upper bound",
+    )
+    compact.add_argument(
+        "--stats", action="store_true", help="Report budget, usage and counting mode on stderr"
+    )
     args = cli.parse_args(argv)
+    if args.command == "fetch-tokenizer":
+        context.counter(args.encoding, fetch=True)
+        print(dump({"encoding": args.encoding, "cached": True}))
+        return 0
     if args.command == "fetch-model":
         semantic.fetch_model(args.model.resolve())
         print(dump({"model": semantic.MODEL_ID}))
@@ -605,7 +657,13 @@ def main(argv=None):
         )
         return 0
     out = args.out.resolve()
-    if args.command == "search":
+    if args.command in {"search", "context"}:
+        if args.command == "context" and args.budget < 1:
+            cli.error("Provide a positive --budget")
+        if args.mode is None:
+            args.mode = "bm25" if args.command == "context" else "literal"
+        if args.limit is None:
+            args.limit = 5 if args.command == "context" else 20
         if args.limit < 1 or not args.query.strip():
             cli.error("Provide a non-empty query and positive limit")
         if args.expand and args.mode == "literal":
@@ -649,7 +707,7 @@ def main(argv=None):
 
 def cli_entry():
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding=UTF)
+        sys.stdout.reconfigure(encoding=UTF, newline="\n")
     try:
         sys.exit(main())
     except (OSError, ValueError, KeyError) as exc:

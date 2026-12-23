@@ -8,8 +8,8 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.3.0"
-description = "Build and search local document collections with BM25 and offline multilingual embeddings"
+version = "0.3.1"
+description = "Local corpus CLI for search, indexing and token-budgeted evidence with citations"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -21,9 +21,11 @@ Repository = "https://github.com/undcore/corpus-skill"
 Issues = "https://github.com/undcore/corpus-skill/issues"
 
 [project.scripts]
+corpus = "corpus_skill.corpus:cli_entry"
 corpus-skill = "corpus_skill.corpus:cli_entry"
 
 [project.optional-dependencies]
+tokens = ["tiktoken>=0.9,<0.15"]
 semantic = ["numpy>=1.24", "onnxruntime>=1.18", "tokenizers>=0.21,<1"]
 documents = ["olefile>=0.47", "pypdf>=5", "pypandoc-binary>=1.15", "Pillow>=10"]
 

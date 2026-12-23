@@ -1,32 +1,41 @@
-# Corpus Skill
+# Corpus CLI
 
 [English](README.md) · [에이전트 지침](SKILL.md) · [MIT 라이선스](LICENSE)
 
-저장해 둔 논문, 메모, 보고서에서 질문에 답할 근거를 찾고 원본 경로와 PDF 쪽 번호, 슬라이드 위치를 확인합니다. 문자열·BM25 검색은 모델 없이 쓸 수 있습니다. 다국어 임베딩을 선택하면 한국어 질문으로 영어 자료도 검색할 수 있습니다. 문서 변환, 임베딩, 검색은 모두 로컬에서 실행됩니다.
+`corpus`는 저장한 자료에서 근거를 찾아 지정한 토큰 예산 안에 출처와 함께 담는 로컬 CLI입니다. 색인, 검색, 발췌에 LLM 호출이 필요 없습니다. 터미널이나 자동화 스크립트에서 독립적으로 사용하고, AI와 연동할 때만 [스킬](SKILL.md)을 추가하세요.
 
-## 설치와 사용
+## CLI로 시작하기
 
-Python 3.10 이상이 필요합니다. 프로젝트 루트에서 다음 명령으로 Codex 스킬을 설치합니다.
-
-```sh
-git clone https://github.com/undcore/corpus-skill.git .agents/skills/corpus-skill
-```
-
-Claude Code에서 사용하려면 설치 경로를 `.claude/skills/corpus-skill`로 바꿉니다. 독립 실행할 때는 원하는 폴더에 복제합니다.
-
-> $corpus-skill로 회의 자료에서 초안 폴더를 제외하고 색인을 만들어 줘. 일정이 확정된 근거를 원본 파일명과 슬라이드 번호로 알려 줘.
-
-터미널 명령으로 설치하려면 복제한 폴더에서 가상 환경을 활성화하고 `python -m pip install .`을 실행합니다. 문서 처리용 Python 패키지까지 설치하려면 `python -m pip install ".[documents]"`를 사용합니다. 이후 아래 명령의 `python scripts/corpus.py` 부분을 `corpus-skill`로 바꿔 실행할 수 있습니다.
-
-아래 명령은 복제한 폴더에서 실행합니다. 원본은 이미 존재하는 폴더로, 출력은 원본과 겹치지 않는 새 폴더로 지정합니다. 개인 자료의 출력 경로는 공유 저장소 밖에 두세요.
+Python 3.10 이상과 가상 환경을 권장합니다. 복제한 저장소나 릴리스 ZIP에서 압축을 푼 폴더에서 실행하세요. 예시의 입력 폴더에 문서를 넣고 전용 색인 폴더는 입력 및 공유 저장소 밖에 두세요.
 
 ```sh
-python scripts/corpus.py doctor
-python scripts/corpus.py build --src ../자료 --out ../색인 --exclude "초안" --preview
-python scripts/corpus.py build --src ../자료 --out ../색인 --exclude "초안"
-python scripts/corpus.py verify --src ../자료 --out ../색인
-python scripts/corpus.py search --out ../색인 "일정 확정" --limit 5
+python -m pip install ".[tokens]"
+corpus fetch-tokenizer --encoding o200k_base
+corpus doctor
+corpus build --src ../자료 --out ./corpus
+corpus verify --src ../자료 --out ./corpus
+corpus context "회의 일정 확정" --budget 512 --stats
 ```
+
+설치 없이 `python scripts/corpus.py`로도 실행할 수 있습니다. 기존 `corpus-skill` 명령은 같은 CLI를 호출합니다. 기본 설치 `python -m pip install .`에는 필수 외부 패키지가 없습니다. 문서 변환과 정확한 토큰 계산을 함께 쓰려면 `python -m pip install ".[documents,tokens]"`를 사용하세요. 색인 생성 전에 `build`에 `--preview`를 붙이면 대상 목록만 확인할 수 있습니다.
+
+## 토큰 예산으로 근거 추리기
+
+`context`의 기본값은 BM25, 상위 5개 후보, 2,000토큰입니다. `--out`을 생략하면 `CORPUS_OUT` 또는 현재 폴더의 `./corpus`를 읽습니다. `search`는 기존처럼 기본 문자열 검색으로 상세 결과를 돌려줍니다.
+
+```sh
+corpus context "신청 기한" --out ../색인 --budget 1000 --encoding o200k_base --stats
+corpus context "A-102" --out ../색인 --mode literal --budget 256
+corpus context "일정 변경" --out ../색인 --mode semantic --model ../e5 --budget 800
+```
+
+- 표준 출력은 한 줄에 근거 하나를 담은 JSON입니다. `source`는 원본 상대 경로, `lines`는 추출 Markdown 본문의 줄 범위, `location`은 확인 가능한 쪽 또는 슬라이드, `evidence`는 추출 방식, `text`는 연속된 원문 발췌입니다. `clipped`가 참이면 일부만 담았습니다. 같은 본문은 공백을 정리해 한 번만 보여 줍니다. `--dedupe`는 유사 문서의 대표만 담습니다. 대체 판본까지 보려면 `search`를 쓰세요.
+- `--budget`은 JSON 기호, 이스케이프, 출처와 마지막 줄바꿈까지 포함한 표준 출력 전체에 적용됩니다. `--stats`는 개수와 계산 기준을 표준 오류로 보냅니다. 두 스트림을 분리하세요. 별도 질문, 채팅 포장, 모델 답변은 예산 밖입니다. 근거가 없거나 출처와 최소 발췌가 들어가지 않으면 출력이 비어 있을 수 있습니다. 예산을 늘리거나 질의를 바꿔 보세요.
+- `--encoding auto`는 [tiktoken](https://github.com/openai/tiktoken)과 검증된 `o200k_base` 캐시가 있으면 이를 사용합니다. 없으면 UTF-8 바이트 수를 바이트 기반 BPE의 보수적인 상한으로 씁니다. `bytes`는 실제 토큰 수가 아닙니다. 특정 인코딩을 요구하면 캐시가 없을 때 오류를 반환합니다. `cl100k_base`도 같은 방법으로 준비할 수 있습니다. 토큰 사전을 내려받는 단계에는 인터넷이 필요합니다. 다른 모델의 토큰 수는 달라질 수 있습니다.
+
+## 선택 사항 · AI 스킬 연결
+
+Codex는 프로젝트의 `.agents/skills/corpus-skill`, Claude Code는 `.claude/skills/corpus-skill`에 ZIP 안의 스킬 폴더를 설치하세요. 스킬은 CLI의 검색 결과를 받아 근거를 확인하고 답변에 출처를 연결합니다. 설치한 CLI만으로도 위 작업을 모두 실행할 수 있습니다.
 
 ## 저장한 자료로 질문에 답하기
 
@@ -38,8 +47,8 @@ python scripts/corpus.py search --out ../색인 "일정 확정" --limit 5
 
 ```sh
 python -m pip install ".[documents,semantic]"
-corpus-skill fetch-model --model ../e5
-corpus-skill build --src ../자료 --out ../색인 --model ../e5
+corpus fetch-model --model ../e5
+corpus build --src ../자료 --out ../색인 --model ../e5
 ```
 
 `fetch-model`은 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)의 고정 버전에서 ONNX 모델과 토크나이저 약 487 MB를 받아 SHA-256을 확인합니다. 오프라인 PC에는 준비한 모델 폴더를 복사하면 됩니다. 스킬 ZIP이나 휠에 가중치는 들어 있지 않습니다.
@@ -47,9 +56,9 @@ corpus-skill build --src ../자료 --out ../색인 --model ../e5
 ### 필요할 때 질문하기
 
 ```sh
-corpus-skill search --out ../색인 --mode semantic --model ../e5 "일정이 바뀐 이유는 무엇인가?" --limit 5
-corpus-skill search --out ../색인 --mode semantic --model ../e5 "일정 변경" --expand "schedule changes" --limit 10
-corpus-skill search --out ../색인 --mode bm25 "일정 변경" --dedupe --limit 5
+corpus search --out ../색인 --mode semantic --model ../e5 "일정이 바뀐 이유는 무엇인가?" --limit 5
+corpus search --out ../색인 --mode semantic --model ../e5 "일정 변경" --expand "schedule changes" --limit 10
+corpus search --out ../색인 --mode bm25 "일정 변경" --dedupe --limit 5
 ```
 
 > $corpus-skill로 저장한 자료에서 일정 변경 이유를 찾아 줘. 한글과 영어 자료를 모두 확인하고 근거마다 파일명과 쪽 번호를 달아 줘. 자료만으로 확인할 수 없는 내용은 따로 표시해 줘.
@@ -62,8 +71,8 @@ corpus-skill search --out ../색인 --mode bm25 "일정 변경" --dedupe --limit
 ## 검색어와 관련성이 높은 본문 찾기
 
 ```sh
-python scripts/corpus.py search --out ../색인 --mode bm25 "세미나 일정을 확정" --limit 5
-python scripts/corpus.py search --out ../색인 --mode bm25 "유전 알고리즘" --expand "genetic algorithm"
+corpus search --out ../색인 --mode bm25 "세미나 일정을 확정" --limit 5
+corpus search --out ../색인 --mode bm25 "유전 알고리즘" --expand "genetic algorithm"
 ```
 
 - 기본값 `--mode literal`은 기존처럼 한 줄에서 대소문자를 구분하지 않고 문자열을 찾습니다. 정확한 인용문이나 기호, 단어 안의 한 글자를 찾을 때 적합합니다.
@@ -77,9 +86,9 @@ python scripts/corpus.py search --out ../색인 --mode bm25 "유전 알고리즘
 ### 비슷한 문서를 묶고 판본 찾기
 
 ```sh
-python scripts/corpus.py search --out ../색인 --mode bm25 "예산 승인" --dedupe --limit 5
-python scripts/corpus.py search --out ../색인 --mode bm25 "예산 승인" --edition v2
-python scripts/corpus.py search --out ../색인 --mode bm25 "예산 승인" --edition "보고서/예산_v2_최종.pdf"
+corpus search --out ../색인 --mode bm25 "예산 승인" --dedupe --limit 5
+corpus search --out ../색인 --mode bm25 "예산 승인" --edition v2
+corpus search --out ../색인 --mode bm25 "예산 승인" --edition "보고서/예산_v2_최종.pdf"
 ```
 
 v0.2.0이나 v0.2.1의 디스크 색인에서 `--dedupe`를 쓰려면 기존 옵션으로 `build`를 한 번 더 실행하세요. 두 옵션은 BM25와 의미 검색에 함께 쓸 수 있습니다. 원본 파일은 변경하지 않습니다.
@@ -116,7 +125,7 @@ Windows에서는 PATH에서 먼저 찾은 다음 Program Files의 기본 설치 
 ```powershell
 winget install --id tesseract-ocr.tesseract --exact --source winget
 winget install --id TheDocumentFoundation.LibreOffice --exact --source winget
-python scripts/corpus.py doctor
+corpus doctor
 ```
 
 한영 OCR을 사용하려면 `languages`에 `kor`와 `eng`이 모두 있는지 확인합니다. 별도 언어 데이터 폴더는 `CORPUS_TESSDATA`로 지정합니다. 스캔 PDF는 PATH에서 `pdftoppm`을 찾을 수 있어야 하며, `pdftotext` 또는 `pypdf`도 필요합니다. 구형 DOC는 임시 프로필로 LibreOffice를 실행할 수 있는 환경에서 변환합니다. 실패 시 처리 기록의 종료 코드를 확인하세요.

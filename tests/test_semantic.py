@@ -97,6 +97,21 @@ class SemanticTests(unittest.TestCase):
         hit = self.search("--dedupe", "--limit", "1")[0]
         self.assertEqual(hit["score"], 1.0)
         self.assertEqual(hit["alternates"][0]["corpus_md"], corpus.md_name("c_v3.txt"))
+        packed = self.run_cli(
+            "context",
+            "도착",
+            "--mode",
+            "semantic",
+            "--model",
+            str(self.model),
+            "--dedupe",
+            "--encoding",
+            "bytes",
+            "--budget",
+            "150",
+        )
+        self.assertEqual([item["source"] for item in packed], ["b_v2.txt"])
+        self.assertNotIn("alternates", packed[0])
         (self.out / semantic.VECTORS).write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "VECTORS"):
             self.search()

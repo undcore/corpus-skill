@@ -43,6 +43,12 @@ jobs:
         run: python -S scripts/corpus.py doctor
       - name: Install document test dependencies
         run: python -m pip install ".[documents]" reportlab numpy
+      - name: Exercise exact token budgets on Linux
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install ".[tokens]"
+          corpus fetch-tokenizer --encoding o200k_base
+          corpus fetch-tokenizer --encoding cl100k_base
       - name: Install OCR, PDF and Word converters
         if: runner.os == 'Linux'
         run: |
@@ -51,7 +57,9 @@ jobs:
             tesseract-ocr tesseract-ocr-eng tesseract-ocr-kor fonts-nanum
           echo "CORPUS_TESSDATA=$(dirname "$(dpkg -L tesseract-ocr-kor | grep '/kor.traineddata$')")" >> "$GITHUB_ENV"
       - name: Check installed tools
-        run: corpus-skill doctor
+        run: |
+          corpus doctor
+          corpus-skill doctor
       - name: Run unit and integration tests
         run: python -m unittest discover -s tests -v
 
@@ -80,7 +88,8 @@ jobs:
           python tools/package_release.py
           (cd dist && sha256sum --check SHA256SUMS.txt)
           python -m pip install --no-deps dist/*.whl
-          corpus-skill doctor
+          corpus doctor
+          corpus context --help
       - name: Pass verified files to the release job
         if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

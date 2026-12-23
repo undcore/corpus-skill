@@ -1,36 +1,41 @@
-# Corpus Skill
+# Corpus CLI
 
 [한국어 사용법](https://github.com/undcore/corpus-skill/blob/main/README.ko.md) · [Agent instructions](https://github.com/undcore/corpus-skill/blob/main/SKILL.md) · [MIT License](https://github.com/undcore/corpus-skill/blob/main/LICENSE)
 
-Search saved papers, notes and reports and cite the original file, PDF page or slide. Literal and BM25 search work without a model. Optional multilingual embeddings let you retrieve passages across languages. Extraction, embedding and search run locally. The source stays untouched.
+`corpus` is a local CLI that retrieves cited evidence from saved documents under a token budget. Index, search and extract passages without an LLM. Use it in scripts or connect the optional [agent skill](SKILL.md) when you want an AI to answer from that evidence.
 
-## Install
+## Start with the CLI
 
-Use Python 3.10 or later. Clone the whole folder into your agent's skills directory. For a project-local Codex installation, run from the project root.
-
-```sh
-git clone https://github.com/undcore/corpus-skill.git .agents/skills/corpus-skill
-```
-
-For Claude Code use `.claude/skills/corpus-skill` as the destination. For standalone use, clone to any directory. Example request for Codex:
-
-> Use $corpus-skill to index the meeting records, skip drafts, and find the slide where the schedule was approved. Cite the original file and flag uncertain results.
-
-## Quick start
-
-For an optional standalone command, run `python -m pip install .` in the clone using your virtual environment. Substitute `corpus-skill` for `python scripts/corpus.py` below. Use `python -m pip install ".[documents]"` to include the optional Python document dependencies.
-
-Run these commands from the cloned folder. Replace the examples with two **separate** directories. Choose an existing input and an empty or new output. Keeping the corpus outside a shared repository helps protect private material.
+Use Python 3.10+ in a virtual environment. From the cloned repository or extracted release folder, point the commands at an existing source folder and a dedicated output outside the sources and any shared repository.
 
 ```sh
-python scripts/corpus.py doctor
-python scripts/corpus.py build --src ../notes --out ../corpus --exclude "drafts" --preview
-python scripts/corpus.py build --src ../notes --out ../corpus --exclude "drafts"
-python scripts/corpus.py verify --src ../notes --out ../corpus
-python scripts/corpus.py search --out ../corpus "approved" --limit 5
+python -m pip install ".[tokens]"
+corpus fetch-tokenizer --encoding o200k_base
+corpus doctor
+corpus build --src ../notes --out ./corpus
+corpus verify --src ../notes --out ./corpus
+corpus context "schedule approval" --budget 512 --stats
 ```
 
-Preview lists the included names without parsing or saving rules. Search prints one JSON object per matching line. Use `source`, `location` and `corpus_md` to inspect the surrounding text. `--all` includes uncertain OCR, partial extractions, vendor and build content. Profiles contain samples and ZIP listings contain names only. Consult the original for calculations or quotations.
+The existing `corpus-skill` command runs the same CLI. Use `python scripts/corpus.py` without installing. The basic installation (`python -m pip install .`) has no required third-party packages. To add document converters alongside exact token counting, install `".[documents,tokens]"`. Use `build --preview` with the same paths to inspect the file list first.
+
+## Budgeted evidence
+
+`context` defaults to BM25, five candidates and a 2,000-token budget. Set `--out` or let it read `CORPUS_OUT` or `./corpus`. The existing `search` command still defaults to literal matching and returns full records.
+
+```sh
+corpus context "application deadline" --out ../corpus --budget 1000 --encoding o200k_base --stats
+corpus context "A-102" --out ../corpus --mode literal --budget 256
+corpus context "schedule change" --out ../corpus --mode semantic --model ../e5 --budget 800
+```
+
+- Each JSON line includes a source path, Markdown body line range (`lines`), evidence type, page or slide when available, and contiguous `text`. A `clipped` flag marks shortened passages. Repeated excerpts are compared after whitespace normalization. `--dedupe` returns group representatives. Use `search` for alternate editions.
+- The hard cap covers stdout including citations, JSON syntax, escaping and the final LF. Keep `--stats` on stderr. Your own prompt, chat formatting and generated answers are outside this budget. Empty stdout means there was no match or no citation with a useful excerpt fit. Try a larger budget or a different query.
+- `--encoding auto` uses [tiktoken](https://github.com/openai/tiktoken) with a verified local `o200k_base` cache when available. Otherwise it bounds UTF-8 bytes conservatively for byte-level BPE. Byte counts can exceed actual token counts. An explicit `o200k_base` or `cl100k_base` request fails if unavailable. Run `corpus fetch-tokenizer --encoding cl100k_base` online once for the second encoding. Counts for other tokenizers may differ.
+
+## Optional agent integration
+
+Place the extracted skill directory in `.agents/skills/corpus-skill` for Codex or `.claude/skills/corpus-skill` for Claude Code. The skill calls the same CLI and guides the agent to check and cite the returned evidence. You can run every command without an agent.
 
 ## Ask questions about a saved collection
 
@@ -40,10 +45,10 @@ Use separate directories for the model, sources and corpus. Install dependencies
 
 ```sh
 python -m pip install ".[documents,semantic]"
-corpus-skill fetch-model --model ../e5
-corpus-skill build --src ../notes --out ../corpus --model ../e5
-corpus-skill search --out ../corpus --mode semantic --model ../e5 "Why did the schedule change?" --limit 5
-corpus-skill search --out ../corpus --mode semantic --model ../e5 "일정 변경" --expand "schedule changes" --limit 10
+corpus fetch-model --model ../e5
+corpus build --src ../notes --out ../corpus --model ../e5
+corpus search --out ../corpus --mode semantic --model ../e5 "Why did the schedule change?" --limit 5
+corpus search --out ../corpus --mode semantic --model ../e5 "일정 변경" --expand "schedule changes" --limit 10
 ```
 
 `fetch-model` downloads the ONNX model and tokenizer (about 487 MB) from a pinned [multilingual-e5-small revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx) and checks their SHA-256 digests. You can copy the verified folder to an offline machine. Model weights are distributed separately. CPU is the default. When using a compatible ONNX Runtime installation, set `CORPUS_PROVIDER` to `DmlExecutionProvider` or `CUDAExecutionProvider` to request GPU execution.
@@ -56,8 +61,8 @@ corpus-skill search --out ../corpus --mode semantic --model ../e5 "일정 변경
 ## Ranked passage search
 
 ```sh
-python scripts/corpus.py search --out ../corpus --mode bm25 "schedule approval" --limit 5
-python scripts/corpus.py search --out ../corpus --mode bm25 "유전 알고리즘" --expand "genetic algorithm"
+corpus search --out ../corpus --mode bm25 "schedule approval" --limit 5
+corpus search --out ../corpus --mode bm25 "유전 알고리즘" --expand "genetic algorithm"
 ```
 
 - The default `--mode literal` preserves case-insensitive line search. Use it for exact strings, punctuation, short identifiers and single syllables inside words.
@@ -70,9 +75,9 @@ python scripts/corpus.py search --out ../corpus --mode bm25 "유전 알고리즘
 ### Group similar documents and select an edition
 
 ```sh
-python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --dedupe --limit 5
-python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --edition v2
-python scripts/corpus.py search --out ../corpus --mode bm25 "budget approval" --edition "reports/budget_v2_final.pdf"
+corpus search --out ../corpus --mode bm25 "budget approval" --dedupe --limit 5
+corpus search --out ../corpus --mode bm25 "budget approval" --edition v2
+corpus search --out ../corpus --mode bm25 "budget approval" --edition "reports/budget_v2_final.pdf"
 ```
 
 For a v0.2.0 or v0.2.1 disk index, repeat the original `build` command once before using `--dedupe`. Both options work together in BM25 and semantic modes and leave the original files untouched.
@@ -114,7 +119,7 @@ On Windows, the tool checks PATH first and then the standard Program Files locat
 ```powershell
 winget install --id tesseract-ocr.tesseract --exact --source winget
 winget install --id TheDocumentFoundation.LibreOffice --exact --source winget
-python scripts/corpus.py doctor
+corpus doctor
 ```
 
 Check for `kor` and `eng` before requesting both. A scanned PDF also requires `pdftoppm` on PATH and either `pdftotext` or `pypdf`. Legacy DOC conversion needs Pandoc and permission to launch headless LibreOffice with a temporary profile. If the host blocks it, inspect the reported exit code and use an authorized local environment.

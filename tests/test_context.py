@@ -1,0 +1,150 @@
+"""Offline CLI integration and hard budget checks on complete JSONL output."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import context
+import corpus
+
+
+class ContextTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.src, self.out = self.root / "src", self.root / "corpus"
+        self.src.mkdir()
+        self.text = (
+            "기록\n" * 90 + '회의 일정은 "수요일"로 확정 👋 <|endoftext|>\n' + "다른 내용\n" * 70
+        )
+        (self.src / "한글 문서.txt").write_text(self.text, encoding="utf8")
+        (self.src / "other.txt").write_text("회의 일정 후보일은 월요일", encoding="utf8")
+        with patch.object(corpus, "tools", return_value={"languages": ["eng"]}):
+            self.call("build", "--src", str(self.src), "--out", str(self.out))
+
+    def call(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(err),
+            patch.dict(os.environ, {"CORPUS_OUT": str(self.out)}),
+        ):
+            self.assertEqual(corpus.main(list(args)), 0)
+        return out.getvalue(), err.getvalue()
+
+    def test_context_counts_exact_serialization_and_preserves_source(self):
+        text, err = self.call(
+            "context", "확정 일정", "--budget", "310", "--encoding", "bytes", "--stats"
+        )
+        stats = json.loads(err)
+        self.assertEqual(stats["used"], len(text.encode()))
+        self.assertLessEqual(stats["used"], 310)
+        item = json.loads(text.splitlines()[0])
+        self.assertEqual(item["source"], "한글 문서.txt")
+        self.assertIn("수요일", item["text"])
+        self.assertTrue(item["clipped"])
+        self.assertIn(item["text"], self.text)
+        a, b = item["lines"]
+        self.assertEqual(b - a, item["text"].count("\n"))
+        self.assertEqual(a, 5 + self.text[: self.text.index(item["text"])].count("\n"))
+
+    def test_byte_budget_without_optional_packages_or_network(self):
+        with patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": str(self.root / "empty")}):
+            text, stats = self.call("context", "일정", "--budget", "1", "--stats")
+            self.assertEqual(text, "")
+            self.assertEqual(
+                json.loads(stats), dict(budget=1, encoding="bytes", used=0, passages=0)
+            )
+            with self.assertRaisesRegex(ValueError, "fetch-tokenizer"):
+                self.call("context", "일정", "--encoding", "o200k_base")
+        command = [
+            sys.executable,
+            "-S",
+            corpus.__file__,
+            "context",
+            "일정",
+            "--stats",
+            "--budget",
+            "350",
+        ]
+        reply = subprocess.run(
+            command,
+            cwd=self.root,
+            env={**os.environ, "CORPUS_OUT": "./corpus"},
+            capture_output=True,
+            check=True,
+        )
+        self.assertTrue(reply.stdout)
+        self.assertEqual(len(reply.stdout), json.loads(reply.stderr)["used"])
+        self.assertNotIn(b"\r", reply.stdout)
+
+    def test_no_match_and_invalid_budget(self):
+        text, stats = self.call("context", "absent", "--encoding", "bytes", "--stats")
+        self.assertEqual(text, "")
+        self.assertEqual(json.loads(stats)["used"], 0)
+        with self.assertRaises(SystemExit):
+            self.call("context", "일정", "--budget", "0")
+
+    def test_ordinary_search_and_context_integrity(self):
+        raw, _ = self.call("search", "수요일", "--out", str(self.out))
+        self.assertIn("snippet", json.loads(raw))
+        (self.out / "SEARCH.sqlite3").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Output changed"):
+            self.call("context", "수요일", "--encoding", "bytes")
+
+    def test_evidence_and_duplicate_filter(self):
+        hit = dict(
+            source='a"\t.txt',
+            snippet="secret phrase",
+            body_line=10,
+            status="partial",
+            evidence="uncertain_ocr",
+            location="page 3",
+        )
+        out, info = context.pack([hit, dict(hit, source="b")], "phrase", "literal", 500, len)
+        self.assertEqual(info["passages"], 1)
+        record = json.loads(out)
+        for name in ("source", "location", "evidence", "status"):
+            self.assertEqual(record[name], hit[name])
+        self.assertEqual(record["lines"], [10, 10])
+
+    def test_distant_terms_do_not_produce_empty_middle(self):
+        hit = dict(
+            source="memo",
+            snippet="red " + "filler " * 100 + "blue",
+            body_line=1,
+            status="ok",
+            evidence="extracted",
+            location=None,
+        )
+        text, _ = context.pack([hit], "red blue", "bm25", 200, len)
+        self.assertIn("red", json.loads(text)["text"])
+
+    @unittest.skipUnless(find_spec("tiktoken"), "optional exact token counting")
+    def test_offline_tokenizers_recount_full_output(self):
+        import tiktoken
+
+        for name in context.VOCABS:
+            if not context.cached(name):
+                self.skipTest("prefetch tokenizers to test exact counts")
+            enc = tiktoken.get_encoding(name)
+            for amount in (1, 32, 75, 127, 256, 1024):
+                with self.subTest(name=name, amount=amount):
+                    data, stats = self.call(
+                        "context", "확정", "--budget", str(amount), "--encoding", name, "--stats"
+                    )
+                    measured = len(enc.encode(data, disallowed_special=()))
+                    self.assertLessEqual(measured, amount)
+                    self.assertEqual(measured, json.loads(stats)["used"])
+                    if amount >= 127:
+                        self.assertIn("수요일", json.loads(data)["text"])

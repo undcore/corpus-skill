@@ -1,4 +1,4 @@
 interface:
-  display_name: "Corpus Skill"
-  short_description: "Search saved documents locally and cite the evidence"
-  default_prompt: "Use $corpus-skill to search my saved documents and answer with citations. Flag missing evidence."
+  display_name: "Corpus CLI"
+  short_description: "Retrieve local evidence within a token budget"
+  default_prompt: "Use $corpus-skill to retrieve up to 1,000 tokens of evidence with corpus context. Cite sources and flag missing evidence."

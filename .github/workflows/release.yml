@@ -44,13 +44,13 @@ jobs:
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
           cat > notes.md <<EOF
-          **Codex · Claude Code** — [Download the skill ZIP](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/corpus-skill-$TAG.zip) and extract the corpus-skill folder into your project's .agents/skills/ or .claude/skills/ directory.
+          **Python CLI** — [Download the wheel](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/corpus_skill-${TAG#v}-py3-none-any.whl) and install it with pip on Python 3.10 or later. Run corpus --help to get started. SHA256SUMS.txt covers the wheel, source distribution and skill ZIP.
 
-          **Python CLI** — Install the .whl file with pip using Python 3.10 or later. SHA256SUMS.txt covers the skill ZIP, wheel and Python source distribution.
+          **Optional Codex · Claude Code integration** — [Download the skill ZIP](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/corpus-skill-$TAG.zip) and extract the corpus-skill folder into your project's .agents/skills/ or .claude/skills/ directory.
 
           [한국어 설치 안내](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.ko.md) · [English guide](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.md) · [MIT License](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/LICENSE)
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Corpus Skill $TAG" --notes-file notes.md --generate-notes \
+            --title "Corpus CLI $TAG" --notes-file notes.md --generate-notes \
             "dist/corpus-skill-$TAG.zip" "dist/corpus_skill-${TAG#v}-py3-none-any.whl" \
             "dist/corpus_skill-${TAG#v}.tar.gz" dist/SHA256SUMS.txt
