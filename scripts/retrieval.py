@@ -15,6 +15,8 @@ REVIEW = {"failed", "unsupported", "needs_ocr", "needs_review", "partial"}
 CHARS = 900
 OVERLAP = 100
 K1, B = 1.2, 0.75
+RERANK_DEPTH = 32
+PROXIMITY_WEIGHT = 2.0
 WORDS = re.compile(r"[가-힣]+|[^\W_가-힣]+")
 LOCATION = re.compile(r"<!-- (page|slide) (\d+)\b")
 
@@ -156,6 +158,8 @@ def populate(db, root, rows):
                     "INSERT INTO postings VALUES(?,?,?)",
                     ((term, count, freq) for term, freq in tf.items()),
                 )
+    # Cover the length statistics query without scanning large passage bodies.
+    db.execute("CREATE INDEX passage_lengths ON passages(hidden, size)")
     db.commit()
     return count
 
@@ -165,8 +169,23 @@ def build_index(root, rows):
         return populate(db, root, rows)
 
 
+def proximity(snippet, terms):
+    """Density of the shortest token span covering all distinct query terms."""
+    last = {}
+    shortest = math.inf
+    for position, word in enumerate(tokens(snippet)):
+        if word in terms:
+            last[word] = position
+            if len(last) == len(terms):
+                width = position - min(last.values()) + 1
+                if width == len(terms):
+                    return 1.0
+                shortest = min(shortest, width)
+    return len(terms) / shortest
+
+
 def ranked(db, query, include_all, limit):
-    """BM25 with positive IDF, one vote per distinct query term, and stable ties."""
+    """BM25 followed by an order-independent proximity boost for complete matches."""
     terms = sorted(set(tokens(query)))
     if not terms:
         raise ValueError("BM25 requires a word or number. Use literal mode for punctuation")
@@ -188,7 +207,22 @@ def ranked(db, query, include_all, limit):
             length_norm = 1 - B + B * size / average
             scores[passage] += idf * tf * (K1 + 1) / (tf + K1 * length_norm)
 
-    for passage in heapq.nsmallest(limit, scores, key=lambda i: (-scores[i], i)):
+    def order(i):
+        return -scores[i], i
+
+    # A fixed candidate pool keeps the top results stable across different limits.
+    # Boosts are nonnegative, so the untouched tail cannot overtake the pool.
+    depth = RERANK_DEPTH if len(terms) > 1 else 0
+    candidates = heapq.nsmallest(max(limit, depth), scores, key=order)
+    if depth:
+        query_terms = set(terms)
+        for passage in candidates[:depth]:
+            row = db.execute("SELECT snippet FROM passages WHERE id=?", (passage,)).fetchone()
+            snippet = row[0]
+            scores[passage] *= 1 + PROXIMITY_WEIGHT * proximity(snippet, query_terms)
+        candidates[:depth] = sorted(candidates[:depth], key=order)
+
+    for passage in candidates[:limit]:
         row = db.execute(
             """SELECT source,status,location,evidence,body_line,end_line,snippet
                FROM passages WHERE id=?""",

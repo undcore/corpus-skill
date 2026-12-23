@@ -41,8 +41,10 @@ python scripts/corpus.py search --out ../corpus --mode bm25 "유전 알고리즘
 
 - The default `--mode literal` preserves case-insensitive line search. Use it for exact strings, punctuation, short identifiers and single syllables inside words.
 - `--mode bm25` ranks passages matching any query term. It normalizes Unicode and case, splits Hangul into overlapping syllable pairs and indexes other words and numbers. This helps match variations such as `연구계획서` and `연구 계획서`. Add related terms with repeated `--expand` options. Translation and synonym inference are manual.
+- As of v0.2.1 the top 32 BM25 candidates receive a proximity boost when all distinct query tokens occur together, in any order. Shorter spans earn a larger boost. This includes terms supplied via `--expand`. Partial matches keep their BM25 score. The candidate pool stays fixed when you change `--limit`.
 - Each result includes a `score` (higher ranks first), `snippet`, original `source`, `location` when available, `evidence`, and the Markdown body range `body_line` through `end_line`. Scores are relative to one query, not probabilities. Passages cover at most 900 characters with 100 characters of overlap within a section. Page, slide, OCR and transcript boundaries stay separate. A source can contribute multiple hits.
-- `build` creates a private `SEARCH.sqlite3` containing text and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the returned Markdown files. Run `verify` for a full audit. Older 0.1.3 corpora work in memory until you repeat the original build command to persist the index. A large legacy corpus can require substantial memory.
+- `build` creates a private `SEARCH.sqlite3` containing text and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the returned Markdown files. Run `verify` for a full audit.
+- Existing v0.2.0 indexes get the new ranking immediately. Repeat the original `build` command once to add a SQLite index for faster passage length statistics. Older v0.1.3 corpora work in memory until you rebuild and can require substantial memory.
 
 ### Measure retrieval
 

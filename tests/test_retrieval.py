@@ -3,6 +3,7 @@
 import io
 import json
 import math
+import sqlite3
 import sys
 import tempfile
 import unicodedata
@@ -62,6 +63,40 @@ class RetrievalTests(unittest.TestCase):
         hit = self.ranked("안녕")[0]
         self.assertEqual(hit["snippet"], "print('안녕하세요')")
         self.assertEqual((hit["body_line"], hit["end_line"]), (5, 5))
+
+    def test_shortest_span_ignores_order_and_requires_every_term(self):
+        terms = {"blue", "red", "green"}
+        self.assertEqual(r.proximity("red blue red", terms), 0)
+        self.assertEqual(r.proximity("red x x blue red x green", terms), 3 / 4)
+        self.assertEqual(r.proximity("red x green blue RED", terms), 1)
+        self.assertEqual(r.proximity("연구계획서", set(r.tokens("계획서 연구"))), 3 / 4)
+
+    def test_proximity_pool_is_independent_of_limit(self):
+        for i in range(40):
+            self.note(f"{i:02}.txt", f"red {i} x blue" if i != 31 else f"{i} x blue red")
+        self.call("build")
+        hits = self.ranked("red blue", "--limit", "40")
+        self.assertEqual(hits[0]["source"], "31.txt")
+        self.assertEqual(self.ranked("blue RED red", "--limit", "1"), hits[:1])
+        self.assertEqual(self.ranked("red blue", "--limit", "33"), hits[:33])
+        self.assertEqual(len(hits), 40)
+        self.assertEqual(len({h["source"] for h in hits}), 40)
+        self.assertGreater(hits[0]["score"], hits[1]["score"])
+        self.assertEqual(self.ranked("red")[0]["source"], "00.txt")
+
+    def test_old_index_without_length_index_has_identical_results(self):
+        self.note("near", "사과 배추 재배")
+        self.note("far", "사과 재배 배추")
+        self.call("build")
+        hits = self.ranked("사과 배추")
+        db = sqlite3.connect(self.out / r.INDEX)
+        try:
+            db.execute("DROP INDEX passage_lengths")
+            db.commit()
+        finally:
+            db.close()
+        legacy = list(r.bm25(self.out, "사과 배추", False, 5))
+        self.assertEqual(legacy, [{k: v for k, v in h.items() if k != "corpus_md"} for h in hits])
 
     def test_ko_spacing_particles_mixed_scripts_and_expansion(self):
         self.note("a", "유전알고리즘을 활용한\n연구 일정은 확정됐다")
