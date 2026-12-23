@@ -72,6 +72,20 @@ The first vector rebuild of an older corpus defaults to `int16`. Add `--vector-f
 
 Integer formats scale each passage by its largest absolute component and round to signed integers. Search normalizes scores in blocks for cosine similarity. Close matches can swap positions and decoding can add CPU time. Compare representative queries if exact ordering matters. The `context --budget` rule applies to all formats.
 
+## Hybrid retrieval
+
+Use `--mode hybrid` when you have both a concrete keyword and a question about its meaning. It works with an existing local vector corpus, including v0.3.2 indexes. For a text-only corpus, repeat the original build with `--model ../e5` first. Hybrid retrieval adds no persistent index. BM25 remains the fast, model-free default for `context`.
+
+```sh
+corpus context "Why was the schedule delayed?" --out ../corpus --mode hybrid --model ../e5 --budget 512 --stats
+corpus search "schedule delay" --out ../corpus --mode hybrid --model ../e5 --expand "일정 연기" --limit 5 --dedupe
+```
+
+- Each passage can receive a vote from each of the first 64 BM25 and semantic results. Weighted reciprocal rank fusion adds `w / (4 + bm25_rank)` and `1 / (4 + semantic_rank)` where available. The BM25 weight is 6 when a top-32 lexical candidate contains every distinct query token in a multi-token query and 0.6 otherwise. After the combined pool, deeper results follow semantic order. Edition and visibility filters precede fusion. Document grouping follows it.
+- Hybrid mode loads the local model for each CLI invocation. It can be considerably slower than BM25, especially on short queries. For a known identifier or exact code, try literal search first.
+- `search` reports a fusion `score` and one-based `bm25_rank` and `semantic_rank`. A null rank means that branch did not contribute. Scores are local to each query. With `--expand`, BM25 uses all terms together, while semantic search interleaves separate phrasings. `query_index` identifies the semantic phrasing when available.
+- `context` omits ranking metadata and clips around matching terms. When no terms match, it keeps the full passage if it fits. After emitting a complete match it skips passages that cover less than half the distinct terms, except the top semantic result. Use raw search to inspect every candidate. A high rank alone does not establish relevance.
+
 ## Ranked passage search
 
 ```sh

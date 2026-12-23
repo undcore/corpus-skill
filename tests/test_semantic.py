@@ -176,14 +176,92 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(self.search("--dedupe", "--expand", "departure")[1]["query_index"], 1)
         self.assertNotIn("query_index", self.search()[0])
 
+    def hybrid(self, query, *args, command="search"):
+        return self.run_cli(command, query, "--mode", "hybrid", "--model", str(self.model), *args)
+
+    def test_hybrid_reuses_existing_vectors_and_verifies_outputs(self):
+        self.build()
+        with self.assertRaisesRegex(ValueError, "build with --model"):
+            self.hybrid("arrival")
+        self.build("--model", str(self.model))
+        before = corpus.inventory(self.out)
+        hits = self.hybrid("도착")
+        self.assertEqual(hits[0]["source"], "b_v2.txt")
+        self.assertIsNone(hits[0]["bm25_rank"])
+        self.assertEqual(hits[0]["semantic_rank"], 1)
+        self.assertIsNone(self.hybrid("?!")[0]["bm25_rank"])
+        self.assertEqual(self.hybrid("arrival", "--limit", "1")[0]["bm25_rank"], 1)
+        self.assertEqual(corpus.inventory(self.out), before)
+        (self.out / semantic.VECTORS).write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "VECTORS"):
+            self.hybrid("arrival")
+
+    def test_hybrid_scope_expansion_context_and_dedupe(self):
+        (self.src / "vendor").mkdir()
+        self.note("vendor/hidden.txt", "secret arrival")
+        self.note("c_v3.txt", "evening   arrival")
+        self.build("--model", str(self.model))
+        hits = self.hybrid("도착", "--expand", "noon")
+        self.assertEqual(len(hits), 3)
+        self.assertEqual(len(self.hybrid("도착", "--all")), 4)
+        self.assertEqual(
+            [x["source"] for x in self.hybrid("도착", "--edition", "v3")], ["c_v3.txt"]
+        )
+        expanded = next(h for h in hits if h["source"] == "a.txt")
+        self.assertEqual((expanded["query_index"], expanded["bm25_rank"]), (1, 1))
+        group = self.hybrid("evening arrival", "--dedupe")[0]
+        self.assertEqual(group["source"], "b_v2.txt")
+        self.assertEqual(group["alternates"][0]["source"], "c_v3.txt")
+        packed = self.hybrid(
+            "evening arrival",
+            "--dedupe",
+            "--budget",
+            "150",
+            "--encoding",
+            "bytes",
+            command="context",
+        )
+        self.assertEqual([x["source"] for x in packed], ["b_v2.txt"])
+        self.assertFalse({"alternates", "bm25_rank", "semantic_rank", "score"} & packed[0].keys())
+        self.assertEqual(self.hybrid("도착", "--budget", "1", command="context"), [])
+
+    def test_hybrid_fixed_pool_and_stable_ties(self):
+        for i in range(semantic.FUSION_DEPTH + 8):
+            self.note(f"f{i:03}.txt", f"arrival platform {i}")
+        self.note("z.txt", "unique evening")
+        self.build("--model", str(self.model), "--vector-format", "int8")
+        few = self.hybrid("unique evening arrival", "--limit", "5")
+        many = self.hybrid("unique evening arrival", "--limit", "200")
+        self.assertEqual(few, many[:5])
+        self.assertEqual(len(many), semantic.FUSION_DEPTH + 11)
+        self.assertEqual(len(many), len({h["source"] for h in many}))
+        self.assertEqual(
+            [h["score"] for h in many], sorted((h["score"] for h in many), reverse=True)
+        )
+        lexical = next(h for h in many if h["source"] == "z.txt")
+        self.assertEqual(lexical["bm25_rank"], 1)
+        self.assertIsNone(lexical["semantic_rank"])
+
     def test_empty_index(self):
         for item in self.src.iterdir():
             item.unlink()
         self.assertEqual(self.build("--model", str(self.model))["vectors"], 0)
         self.assertEqual(self.search(), [])
+        self.assertEqual(self.hybrid("arrival"), [])
 
 
 class ModelTests(unittest.TestCase):
+    def test_fusion_votes_by_passage_and_rewards_agreement(self):
+        order, scores, ranks = semantic.fuse([1, 2, 3], [2, 1, 4], False)
+        self.assertEqual(set(order), {1, 2, 3, 4})
+        self.assertEqual(ranks[1], (1, 2))
+        self.assertEqual(ranks[4], (None, 3))
+        self.assertGreater(scores[1], scores[3])
+        self.assertGreater(scores[2], scores[4])
+        self.assertEqual(semantic.fuse([1, 2, 3], [2, 1, 4], True)[0][0], 1)
+        self.assertEqual(semantic.fuse([1, 2], [2, 3], False)[0][0], 2)
+        self.assertEqual(semantic.fuse([1, 2], [2, 3], True)[0][0], 1)
+
     def test_fetch_does_not_overwrite_foreign_files(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "tokenizer.json"

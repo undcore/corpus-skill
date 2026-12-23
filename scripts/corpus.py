@@ -470,10 +470,10 @@ def retrieve(args, out):
         else:
             legacy_rows = load(out)[1].values()
         query = " ".join([args.query, *args.expand])
-        if args.mode == "semantic":
+        if args.mode in {"semantic", "hybrid"}:
             fmt = semantic.stored_format(meta)
             if legacy_rows is not None or meta.get("embedding") != semantic.MODEL_ID or not fmt:
-                raise ValueError("Run build with --model before semantic search")
+                raise ValueError("Run build with --model before semantic or hybrid search")
             check_output(out, semantic.FORMATS[fmt], expected)
             hits = semantic.search(
                 out,
@@ -485,6 +485,7 @@ def retrieve(args, out):
                 edition=args.edition,
                 expand=args.expand,
                 fmt=fmt,
+                hybrid=args.mode == "hybrid",
             )
         else:
             hits = list(
@@ -555,7 +556,9 @@ def main(argv=None):
         choices=tuple(semantic.FORMATS),
         help="Vector storage (default int16, preserves explicit format on refresh)",
     )
-    find.add_argument("--model", type=Path, help="Local E5 model directory for semantic search")
+    find.add_argument(
+        "--model", type=Path, help="Local E5 model directory for semantic or hybrid search"
+    )
     for cmd in (make, check):
         cmd.add_argument("--out", type=Path, required=True)
     for cmd in (make, check):
@@ -585,15 +588,15 @@ def main(argv=None):
     find.add_argument("query")
     find.add_argument(
         "--mode",
-        choices=["literal", "bm25", "semantic"],
-        help="Exact substring by line, BM25 or semantic ranking",
+        choices=["literal", "bm25", "semantic", "hybrid"],
+        help="Exact substring by line, BM25, semantic or hybrid ranking",
     )
     find.add_argument(
         "--expand",
         action="append",
         default=[],
         metavar="TEXT",
-        help="Add BM25 terms or a separate semantic query, e.g. a translation (repeatable)",
+        help="Add BM25 terms, a semantic query, or both in hybrid mode (repeatable)",
     )
     find.add_argument(
         "--all",
@@ -671,19 +674,19 @@ def main(argv=None):
             cli.error("Provide a non-empty query and positive limit")
         if args.expand and args.mode == "literal":
             cli.error("--expand requires a ranked mode")
-        if args.mode == "semantic" and (
+        if args.mode in {"semantic", "hybrid"} and (
             len(args.expand) > 7 or any(not x.strip() for x in args.expand)
         ):
             cli.error("Use at most seven non-empty semantic expansions")
         if (args.dedupe or args.edition is not None) and args.mode == "literal":
             cli.error("--dedupe and --edition require a ranked mode")
-        if args.mode == "semantic":
+        if args.mode in {"semantic", "hybrid"}:
             if args.model is None and os.getenv("CORPUS_MODEL"):
                 args.model = Path(os.environ["CORPUS_MODEL"])
             if args.model is None:
                 cli.error("Supply --model or set CORPUS_MODEL for semantic search")
         elif args.model is not None:
-            cli.error("Search with --model requires --mode semantic")
+            cli.error("Search with --model requires --mode semantic or hybrid")
         if args.edition is not None and not args.edition.strip():
             cli.error("Provide a non-empty edition")
         return search(args, out)

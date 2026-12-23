@@ -58,6 +58,56 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(b - a, item["text"].count("\n"))
         self.assertEqual(a, 5 + self.text[: self.text.index(item["text"])].count("\n"))
 
+    def test_hybrid_focused_clip_and_unmatched_passage(self):
+        text = "unrelated sentence\n" * 33 + "target decision 🍏\n" + "other line\n" * 15
+        hit = dict(
+            source="a.txt",
+            snippet=text,
+            body_line=7,
+            evidence="extracted",
+            location="page 5",
+            status="ok",
+        )
+
+        def count(s):
+            return len(s.encode())
+
+        for budget in (1, 128, 240, 512, 2000):
+            output, info = context.pack([hit, hit], "target decision", "hybrid", budget, count)
+            self.assertLessEqual(info["used"], budget)
+            self.assertEqual(info["used"], count(output))
+            if budget >= 240:
+                item = json.loads(output)
+                self.assertIn("target decision", item["text"])
+                self.assertIn(item["text"], text)
+                self.assertTrue(item["clipped"])
+                self.assertEqual(item["location"], "page 5")
+                self.assertEqual(item["lines"][0], 7 + text[: text.index(item["text"])].count("\n"))
+        output, _ = context.pack([hit], "결정", "hybrid", 2000, count)
+        self.assertEqual(json.loads(output)["text"], text.strip())
+
+    def test_hybrid_drops_weak_tail_only_after_complete_evidence(self):
+        def item(text, rank):
+            return dict(
+                source="log",
+                snippet=text,
+                location=None,
+                body_line=1,
+                status="ok",
+                evidence="extracted",
+                semantic_rank=rank,
+            )
+
+        direct = item("station closure notice", 2)
+        lead = item("train service suspended", 1)
+        tail = item("weather notice", 3)
+        for hits, n in [([direct, lead, tail], 2), ([lead, tail], 2), ([direct, tail], 1)]:
+            body, stats = context.pack(hits, "station closure notice", "hybrid", 1000, len)
+            self.assertEqual(stats["passages"], n)
+            self.assertEqual(
+                [json.loads(x)["text"] for x in body.splitlines()], [h["snippet"] for h in hits[:n]]
+            )
+
     def test_byte_budget_without_optional_packages_or_network(self):
         with patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": str(self.root / "empty")}):
             text, stats = self.call("context", "일정", "--budget", "1", "--stats")

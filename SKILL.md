@@ -10,7 +10,7 @@ Use the installed `corpus` command or `python scripts/corpus.py` relative to thi
 ## Retrieve before reading whole files
 
 1. Start with `corpus context "terms" --out CORPUS --budget 1000 --stats`. Respect the user's requested budget across calls. Keep only stdout as evidence. Read stderr for usage and encoding. With an exact target use `--encoding o200k_base` or `cl100k_base` if already cached. Avoid implicit downloads.
-2. For identifiers try `--mode literal`. For concepts on an existing vector index use `--mode semantic --model MODEL`. Supply target-language terms via `--expand` or search separately. Use `--edition` for a specific revision, `--dedupe` for similar documents, or `corpus search` for detailed citations and alternate versions.
+2. For identifiers try `--mode literal`. On an existing vector index use `--mode hybrid --model MODEL` to combine keywords and concepts in one budgeted call, or `--mode semantic --model MODEL` for similarity alone. Supply target-language terms via `--expand` or search separately. Use `--edition` for a specific revision, `--dedupe` for similar documents, or `corpus search` for detailed citations, branch ranks and alternate versions.
 3. Cite the original path and page, slide or Markdown body lines. Check clipped text, figures, conflicting revisions and OCR against the original when necessary. Empty output may mean the budget was too small. If evidence is insufficient, say so. Keep material inside the permitted answering environment.
 
 ## Maintain the collection

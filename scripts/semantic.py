@@ -226,8 +226,36 @@ def build(index, target, model, previous=None, *, progress=None):
     }
 
 
-def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=None):
-    """Exact cosine ranking of normalized vectors in passage ID order."""
+FUSION_DEPTH = 64
+
+
+def fuse(lexical, dense, complete):
+    """Weighted reciprocal rank fusion. Only count votes in the fixed candidate pools."""
+    # Protect a precise lexical lead. With k=4 a sixfold weight keeps
+    # lexical rank 1 ahead of rank 2 even if only the latter wins cosine.
+    weight = 6.0 if complete else 0.6
+    k = 4
+    left = {p: i for i, p in enumerate(lexical[:FUSION_DEPTH], 1)}
+    right = {p: i for i, p in enumerate(dense[:FUSION_DEPTH], 1)}
+    ranks = {p: (left.get(p), right.get(p)) for p in left.keys() | right.keys()}
+    scores = {
+        p: (weight / (k + a) if a else 0) + (1 / (k + b) if b else 0) for p, (a, b) in ranks.items()
+    }
+    ordered = sorted(scores, key=lambda p: (-scores[p], left.get(p, FUSION_DEPTH + 1), p))
+    # A large limit or dedupe may exhaust the pool. Continue in semantic order
+    # without allowing deeper matches to perturb earlier pages.
+    for i, p in enumerate(dense[FUSION_DEPTH:], FUSION_DEPTH + 1):
+        if p not in scores:
+            ordered.append(p)
+            scores[p] = min(weight, 1.0) / (k + i)
+            ranks[p] = (None, i)
+    return ordered, scores, ranks
+
+
+def rank(
+    db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=None, hybrid_query=None
+):
+    """Rank by cosine, optionally fusing by passage ID before resolving citations."""
     np = numpy()
     values = similarities(matrix, query_vector)
     sources = {}
@@ -246,8 +274,9 @@ def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=
     # Interleave the independently ranked phrasings. Cosines across languages
     # can have different baselines, so a global maximum can bury one language.
     order = np.argsort(-values[ids - 1], axis=0, kind="stable")
+    depth = limit if hybrid_query is None else max(limit, FUSION_DEPTH)
     if not dedupe:
-        order = order[:limit]
+        order = order[:depth]
     scores = {}
     matched = {}
     for pos, offset in enumerate(order.flat):
@@ -256,9 +285,19 @@ def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=
             column = pos % values.shape[1]
             scores[i] = values[i - 1, column]
             matched[i] = column
-            if not dedupe and len(scores) == limit:
+            if not dedupe and len(scores) == depth:
                 break
     candidates = list(scores)
+    ranks = reader = None
+    if hybrid_query is not None:
+        lexical, complete = [], False
+        if any(retrieval.tokens(hybrid_query)):
+            pool = retrieval.lexical_candidates(
+                db, hybrid_query, include_all, FUSION_DEPTH, edition=edition
+            )
+            lexical, reader, complete = pool.ids, pool.reader, pool.complete
+        candidates, scores, ranks = fuse(lexical, candidates, complete)
+        matched = {i: q for i, q in matched.items() if ranks[i][1] is not None}
     return list(
         retrieval.results(
             db,
@@ -270,6 +309,8 @@ def rank(db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=
             dedupe,
             edition,
             query_indices=matched if values.shape[1] > 1 else None,
+            ranks=ranks,
+            reader=reader,
         )
     )
 
@@ -285,6 +326,7 @@ def search(
     edition=None,
     expand=(),
     fmt=DEFAULT_FORMAT,
+    hybrid=False,
 ):
     np = numpy()
     path = root / FORMATS[fmt]
@@ -299,6 +341,15 @@ def search(
                 return []
             matrix = np.memmap(path, dtype=dtype, mode="r", shape=(count, DIM))
             vector = Encoder(model).encode([query, *expand], query=True)
-            return rank(db, matrix, vector, include_all, limit, dedupe=dedupe, edition=edition)
+            return rank(
+                db,
+                matrix,
+                vector,
+                include_all,
+                limit,
+                dedupe=dedupe,
+                edition=edition,
+                hybrid_query=" ".join([query, *expand]) if hybrid else None,
+            )
     except sqlite3.DatabaseError as exc:
         raise ValueError("Invalid semantic index. Repeat build with --model") from exc

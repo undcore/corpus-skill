@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from functools import lru_cache, partial
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__:
     from . import editions
@@ -282,7 +283,15 @@ class Reader:
         return hit
 
 
-def ranked(db, query, include_all, limit, *, dedupe=False, edition=None, root=None):
+class LexicalCandidates(NamedTuple):
+    ids: list
+    scores: dict
+    sources: dict
+    reader: Reader
+    complete: bool
+
+
+def lexical_candidates(db, query, include_all, limit, *, dedupe=False, edition=None, root=None):
     """BM25 followed by an order-independent proximity boost for complete matches."""
     terms = sorted(set(tokens(query)))
     if not terms:
@@ -350,8 +359,26 @@ def ranked(db, query, include_all, limit, *, dedupe=False, edition=None, root=No
             scores[passage] *= 1 + PROXIMITY_WEIGHT * proximity(snippet, query_terms)
         candidates[:depth] = sorted(candidates[:depth], key=order)
 
+    strong = bool(complete and any(p in complete for p in candidates[:depth]))
+    return LexicalCandidates(
+        candidates if dedupe else candidates[:limit], scores, sources, reader, strong
+    )
+
+
+def ranked(db, query, include_all, limit, *, dedupe=False, edition=None, root=None):
+    pool = lexical_candidates(
+        db, query, include_all, limit, dedupe=dedupe, edition=edition, root=root
+    )
     yield from results(
-        db, candidates, scores, sources, include_all, limit, dedupe, edition, reader=reader
+        db,
+        pool.ids,
+        pool.scores,
+        pool.sources,
+        include_all,
+        limit,
+        dedupe,
+        edition,
+        reader=pool.reader,
     )
 
 
@@ -366,6 +393,7 @@ def results(
     edition,
     *,
     query_indices=None,
+    ranks=None,
     reader=None,
 ):
     """Resolve the same citation fields and document groups in either ranked mode."""
@@ -375,7 +403,9 @@ def results(
     def hit(passage):
         result = reader.hit(passage)
         result["score"] = round(float(scores[passage]), 8)
-        if query_indices is not None:
+        if ranks is not None:
+            result["bm25_rank"], result["semantic_rank"] = ranks[passage]
+        if query_indices is not None and passage in query_indices:
             result["query_index"] = query_indices[passage]
         if dedupe or edition:
             result["edition_labels"] = editions.labels(result["source"])

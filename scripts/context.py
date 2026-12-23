@@ -104,30 +104,46 @@ def excerpt(hit, span, width):
     return item
 
 
+HYBRID_WIDTH = 220
+
+
 def pack(hits, query, mode, budget, count):
     """Preserve rank order. Recount serialized output including paths, escapes and LF."""
-    terms = set(retrieval.tokens(query)) if mode == "bm25" else set()
+    terms = set(retrieval.tokens(query)) if mode in {"bm25", "hybrid"} else set()
     output = ""
     used = 0
     seen = set()
     emitted = 0
+    direct = False
     for hit in hits:
         text = hit["snippet"]
         key = " ".join(text.split())
         if not key or key in seen:
             continue
+        if direct and hit.get("semantic_rank") != 1:
+            coverage = terms.intersection(retrieval.tokens(text))
+            # Once a complete match has actually been emitted, avoid spending
+            # the remaining budget on weak partials. Preserve the best semantic lead.
+            if len(coverage) * 2 < len(terms):
+                continue
         if mode == "literal":
             match = re.search(re.escape(query), text, re.IGNORECASE)
             if not match:
                 continue
             span = match.span()
-        elif mode == "bm25":
+        elif terms:
             span = focus(text, terms, len(text))
         else:
             span = (0, len(text))
         # Semantic similarity need not align with any one word. Keep its whole
         # passage when possible. Literal clips must contain the complete match.
         high = min(len(text), max(520, span[1] - span[0])) if terms else len(text)
+        if mode == "hybrid" and (
+            direct or (budget < 512 and terms.issubset(retrieval.tokens(text)))
+        ):
+            # Keep context around specific matches. A semantic-only result
+            # may have no lexical anchor, so retain its entire passage if it fits.
+            high = min(len(text), max(HYBRID_WIDTH, span[1] - span[0] + 96))
         low = min(len(text), 48)
         if mode == "literal":
             low = max(low, len(query))
@@ -153,6 +169,8 @@ def pack(hits, query, mode, budget, count):
             ):
                 continue
             seen.update((key, normalized))
+            if mode == "hybrid" and terms and not direct:
+                direct = terms.issubset(retrieval.tokens(piece))
             emitted += 1
             output += line
             used = size
