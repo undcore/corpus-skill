@@ -395,6 +395,7 @@ def results(
     query_indices=None,
     ranks=None,
     reader=None,
+    similarity=None,
 ):
     """Resolve the same citation fields and document groups in either ranked mode."""
 
@@ -403,6 +404,12 @@ def results(
     def hit(passage):
         result = reader.hit(passage)
         result["score"] = round(float(scores[passage]), 8)
+        if similarity is not None:
+            values, baseline = similarity
+            result["_signals"] = [
+                (float(value), float(value - reference))
+                for value, reference in zip(values[passage - 1], baseline)
+            ]
         if ranks is not None:
             result["bm25_rank"], result["semantic_rank"] = ranks[passage]
         if query_indices is not None and passage in query_indices:

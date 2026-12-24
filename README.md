@@ -30,8 +30,23 @@ corpus context "schedule change" --out ../corpus --mode semantic --model ../e5 -
 ```
 
 - Each JSON line includes a source path, Markdown body line range (`lines`), evidence type, page or slide when available, and contiguous `text`. A `clipped` flag marks shortened passages. Repeated excerpts are compared after whitespace normalization. `--dedupe` returns group representatives. Use `search` for alternate editions.
-- The hard cap covers stdout including citations, JSON syntax, escaping and the final LF. Keep `--stats` on stderr. Your own prompt, chat formatting and generated answers are outside this budget. Empty stdout means there was no match or no citation with a useful excerpt fit. Try a larger budget or a different query.
+- The hard cap covers stdout including citations, JSON syntax, escaping and the final LF. Keep `--stats` on stderr. Your own prompt, chat formatting and generated answers are outside this budget.
 - `--encoding auto` uses [tiktoken](https://github.com/openai/tiktoken) with a verified local `o200k_base` cache when available. Otherwise it bounds UTF-8 bytes conservatively for byte-level BPE. Byte counts can exceed actual token counts. An explicit `o200k_base` or `cl100k_base` request fails if unavailable. Run `corpus fetch-tokenizer --encoding cl100k_base` online once for the second encoding. Counts for other tokenizers may differ.
+
+### When to send context
+
+Ranked `context` and `serve` requests default to `--evidence auto`. This local check uses the existing index. It needs no extra model, network call or rebuild. It tightens excerpts around nearby matches and removes weak candidates while preserving the order of the rest. `search` and literal matching are unchanged. Use `--evidence off` to reproduce v0.3.4 packing and stats, especially when exploring indirect references.
+
+Read `stats.evidence` separately from the extraction type on each citation. `stats.filtered` counts weak candidates examined and skipped before packing. No status text is added to the evidence stream.
+
+| Status | What to do |
+| --- | --- |
+| `supported` | Check the excerpts against the question before citing them. |
+| `insufficient` | Candidates looked weak. Try another phrasing, `--expand` or inspect raw results. |
+| `no_matches` | Check spelling, scope and edition. |
+| `budget_too_small` | Increase the budget to fit a useful cited excerpt. |
+
+The last three states produce empty stdout. You can skip the downstream model call. This is a relevance estimate. Similar topics may pass without answering the question, and paraphrases may be missed. The filter checks content-term coverage for each phrasing. For vector modes it also considers the pinned E5 cosine and its gap from the fifth eligible neighbour (last if fewer), separately for each phrasing. Similarity applies to a passage as a whole, so inspect clipped text.
 
 ## Optional agent integration
 
@@ -84,7 +99,7 @@ corpus search "schedule delay" --out ../corpus --mode hybrid --model ../e5 --exp
 - Each passage can receive a vote from each of the first 64 BM25 and semantic results. Weighted reciprocal rank fusion adds `w / (4 + bm25_rank)` and `1 / (4 + semantic_rank)` where available. The BM25 weight is 6 when a top-32 lexical candidate contains every distinct query token in a multi-token query and 0.6 otherwise. After the combined pool, deeper results follow semantic order. Edition and visibility filters precede fusion. Document grouping follows it.
 - Hybrid mode loads the local model for each CLI invocation. It can be considerably slower than BM25, especially on short queries. For a known identifier or exact code, try literal search first.
 - `search` reports a fusion `score` and one-based `bm25_rank` and `semantic_rank`. A null rank means that branch did not contribute. Scores are local to each query. With `--expand`, BM25 uses all terms together, while semantic search interleaves separate phrasings. `query_index` identifies the semantic phrasing when available.
-- `context` omits ranking metadata and clips around matching terms. When no terms match, it keeps the full passage if it fits. After emitting a complete match it skips passages that cover less than half the distinct terms, except the top semantic result. Use raw search to inspect every candidate. A high rank alone does not establish relevance.
+- `context` omits ranking metadata. After a complete match, further excerpts need full content-term coverage for a phrasing. The top semantic result can also qualify with strong semantic support alone.
 
 ## Keep a model loaded for multiple questions
 
@@ -105,7 +120,7 @@ Run `corpus serve --out ../corpus --model ../e5` without `--interactive`. Keep s
 {"command":"search","query":"deadline","mode":"semantic","limit":3}
 ```
 
-- The default request is `context` with `hybrid` retrieval, five candidates and a 2,000-token budget. `search` returns detailed records with a default limit of 20. Startup flags set defaults. Requests can set `command`, `query`, `mode`, `limit`, `expand` (array), `edition`, `dedupe` and, for context, `budget` and `encoding`. Corpus, model and `--all` visibility are fixed at startup.
+- The default request is `context` with `hybrid` retrieval, five candidates and a 2,000-token budget. `search` returns detailed records with a default limit of 20. Startup flags set defaults. Requests can set `command`, `query`, `mode`, `limit`, `expand` (array), `edition`, `dedupe` and, for context, `budget`, `encoding` and `evidence` (`auto` or `off`). Corpus, model and `--all` visibility are fixed at startup.
 - On success, `ok` is true and `output` is a string identical to the corresponding CLI output for the same options. **Pass only the decoded output string to the LLM.** The budget covers that string, including citations and line endings. The JSON wrapper and `stats` are outside the budget. Raw search has no budget and returns null stats.
 - A malformed request returns `{"ok":false,"error":"..."}` and the next line can still be processed. The input limit is 65,536 characters per line including the newline. Send EOF to finish. See [a Python client](#python-client) below.
 

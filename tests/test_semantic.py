@@ -299,6 +299,29 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(replies[-1]["output"], "")
         self.assertEqual(corpus.inventory(self.out), before)
 
+    def test_service_evidence_override_and_raw_output(self):
+        self.build("--model", str(self.model))
+        queries = [
+            dict(query="도착"),
+            dict(query="도착", evidence="off"),
+            dict(query="도착", command="search", evidence="auto"),
+            dict(query="도착", evidence="unknown"),
+            dict(query="도착", command="search"),
+            dict(query="도착", mode="semantic", limit=1, evidence="auto"),
+        ]
+        data = "".join(json.dumps(item) + "\n" for item in queries)
+        output, _ = self.serve(io.StringIO(data), "--encoding", "bytes")
+        replies = [json.loads(x) for x in output.splitlines()]
+        self.assertEqual([r["ok"] for r in replies], [True, True, False, False, True, True])
+        self.assertEqual(replies[0]["stats"]["evidence"], "supported")
+        self.assertEqual(replies[0]["stats"]["passages"], 1)
+        self.assertEqual(replies[1]["stats"]["passages"], 2)
+        self.assertNotIn("evidence", replies[1]["stats"])
+        self.assertNotIn("_signals", replies[4]["output"])
+        self.assertEqual(replies[5]["stats"]["evidence"], "supported")
+        output, _ = self.serve(io.StringIO(data), "--evidence", "off", "--encoding", "bytes")
+        self.assertEqual(json.loads(output.splitlines()[0]), replies[1])
+
     def test_service_rejects_malformed_and_out_of_scope_requests(self):
         (self.src / "vendor").mkdir()
         self.note("vendor/other.txt", "secret arrival")
@@ -414,3 +437,43 @@ class ModelTests(unittest.TestCase):
         )
         q = model.encode(["기차 막차는 언제 출발하나요?"], query=True)[0]
         self.assertGreater(passages[0] @ q, passages[1] @ q)
+
+    @unittest.skipUnless(os.getenv("CORPUS_TEST_MODEL"), "set CORPUS_TEST_MODEL for local E5")
+    def test_real_context_abstains_and_preserves_cross_language(self):
+        model = Path(os.environ["CORPUS_TEST_MODEL"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src, out = root / "src", root / "out"
+            src.mkdir()
+            (src / "cake.txt").write_text("Lemon cake needs flour and sugar.", encoding="utf8")
+            (src / "rail.txt").write_text("The last train leaves at midnight.", encoding="utf8")
+            opts = ["--out", str(out), "--model", str(model)]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(corpus.main(["build", "--src", str(src), *opts]), 0)
+            for question, source in [
+                ("기차 막차는 언제 출발하나요?", "rail.txt"),
+                ("레몬 케이크를 만들려면 어떤 재료가 필요해?", "cake.txt"),
+                ("목성의 위성 유로파의 공전 주기는?", None),
+            ]:
+                stream = io.StringIO()
+                with redirect_stdout(stream):
+                    self.assertEqual(
+                        corpus.main(
+                            [
+                                "context",
+                                question,
+                                *opts,
+                                "--mode",
+                                "hybrid",
+                                "--limit",
+                                "1",
+                                "--encoding",
+                                "bytes",
+                            ]
+                        ),
+                        0,
+                    )
+                if source is None:
+                    self.assertEqual(stream.getvalue(), "")
+                else:
+                    self.assertEqual(json.loads(stream.getvalue())["source"], source)

@@ -497,6 +497,7 @@ def retrieve(args, out, encoder=None):
                 fmt=fmt,
                 hybrid=args.mode == "hybrid",
                 encoder=encoder,
+                evidence=args.command == "context" and args.evidence == "auto",
             )
         else:
             hits = list(
@@ -525,8 +526,15 @@ def query_output(args, out, encoder=None):
     if args.command == "context":
         encoding, count = context.counter(args.encoding)
         hits = retrieve(args, out, encoder)
-        query = " ".join([args.query, *args.expand])
-        output, stats = context.pack(hits, query, args.mode, args.budget, count)
+        output, stats = context.pack(
+            hits,
+            args.query,
+            args.mode,
+            args.budget,
+            count,
+            evidence=args.evidence,
+            expand=args.expand,
+        )
         return (output,), dict(stats, encoding=encoding)
     return (dump(hit) + "\n" for hit in retrieve(args, out, encoder)), None
 
@@ -642,6 +650,12 @@ def main(argv=None):
     raw.add_argument("query")
     raw.add_argument("--out", type=Path, required=True)
     compact = argparse.ArgumentParser(add_help=False, parents=[find])
+    compact.add_argument(
+        "--evidence",
+        choices=["auto", "off"],
+        default="auto",
+        help="Filter weak ranked context locally (default auto), or use legacy packing (off)",
+    )
     compact.add_argument(
         "--out",
         type=Path,

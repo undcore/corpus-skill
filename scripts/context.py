@@ -105,22 +105,65 @@ def excerpt(hit, span, width):
 
 
 HYBRID_WIDTH = 220
+QUESTION_WORDS = set(
+    "a an the is are was were do does did to of at for by in on and or what which how why when where who".split()
+)
 
 
-def pack(hits, query, mode, budget, count):
+def content_terms(query):
+    tokens = set(retrieval.tokens(query))
+    return tokens - QUESTION_WORDS or tokens
+
+
+def supported(hit, choices, text, *, complete=False):
+    """Estimate topical support, not entailment. Expansions are alternatives."""
+    words = set(retrieval.tokens(text))
+    for terms in choices:
+        if terms and terms <= words:
+            return True
+        overlap = len(terms & words)
+        if not complete and overlap >= 2 and 2 * overlap >= len(terms):
+            return True
+    # After a direct citation, keep the best independent semantic lead,
+    # but don't spend the remaining budget on weaker topical neighbours.
+    if complete and hit.get("semantic_rank") != 1:
+        return False
+    # Only the pinned E5 model produces these private signals. Fused ranks
+    # alone cannot distinguish an unrelated nearest neighbour from a good one.
+    for terms, (cosine, gap) in zip(choices, hit.get("_signals", ())):
+        if cosine >= 0.83 or (cosine >= 0.78 and gap >= 0.04):
+            return True
+        # Cross-script questions can have lower absolute scores. Only relax
+        # the floor when the lead stands out within that same phrasing.
+        if cosine >= 0.69 and gap >= 0.05:
+            korean = any("가" <= w[0] <= "힣" for w in terms)
+            if korean != any("가" <= w[0] <= "힣" for w in words):
+                return True
+    return False
+
+
+def pack(hits, query, mode, budget, count, *, evidence="off", expand=()):
     """Preserve rank order. Recount serialized output including paths, escapes and LF."""
+    auto = evidence == "auto" and mode != "literal"
+    choices = [content_terms(q) for q in (query, *expand)] if auto else []
+    query = " ".join([query, *expand])
     terms = set(retrieval.tokens(query)) if mode in {"bm25", "hybrid"} else set()
     output = ""
     used = 0
     seen = set()
     emitted = 0
     direct = False
+    candidates = filtered = 0
     for hit in hits:
         text = hit["snippet"]
         key = " ".join(text.split())
         if not key or key in seen:
             continue
-        if direct and hit.get("semantic_rank") != 1:
+        candidates += 1
+        if auto and not supported(hit, choices, text, complete=direct):
+            filtered += 1
+            continue
+        if not auto and direct and hit.get("semantic_rank") != 1:
             coverage = terms.intersection(retrieval.tokens(text))
             # Once a complete match has actually been emitted, avoid spending
             # the remaining budget on weak partials. Preserve the best semantic lead.
@@ -138,9 +181,18 @@ def pack(hits, query, mode, budget, count):
         # Semantic similarity need not align with any one word. Keep its whole
         # passage when possible. Literal clips must contain the complete match.
         high = min(len(text), max(520, span[1] - span[0])) if terms else len(text)
-        if mode == "hybrid" and (
-            direct or (budget < 512 and terms.issubset(retrieval.tokens(text)))
-        ):
+        full = bool(terms) and terms.issubset(retrieval.tokens(text))
+        if auto and full and not direct and (mode == "bm25" or budget >= 512):
+            # A repeated match can be a heading followed by the actual evidence.
+            # Tighten only an isolated cluster, never a broad or repeated one.
+            start, end = span
+            if (
+                end - start <= 128
+                and not terms.issubset(retrieval.tokens(text[:start]))
+                and not terms.issubset(retrieval.tokens(text[end:]))
+            ):
+                high = min(high, 280)
+        elif (auto and full) or (mode == "hybrid" and (direct or (budget < 512 and full))):
             # Keep context around specific matches. A semantic-only result
             # may have no lexical anchor, so retain its entire passage if it fits.
             high = min(len(text), max(HYBRID_WIDTH, span[1] - span[0] + 96))
@@ -168,12 +220,25 @@ def pack(hits, query, mode, budget, count):
                 mode == "literal" and query.casefold() not in piece.casefold()
             ):
                 continue
+            if auto and not supported(hit, choices, piece, complete=direct):
+                continue
             seen.update((key, normalized))
-            if mode == "hybrid" and terms and not direct:
+            if (mode == "hybrid" or auto) and terms and not direct:
                 direct = terms.issubset(retrieval.tokens(piece))
             emitted += 1
             output += line
             used = size
             if used == budget:
                 break
-    return output, {"used": used, "budget": budget, "passages": emitted}
+    stats = {"used": used, "budget": budget, "passages": emitted}
+    if auto:
+        if emitted:
+            state = "supported"
+        elif not candidates:
+            state = "no_matches"
+        elif filtered == candidates:
+            state = "insufficient"
+        else:
+            state = "budget_too_small"
+        stats.update(evidence=state, filtered=filtered)
+    return output, stats

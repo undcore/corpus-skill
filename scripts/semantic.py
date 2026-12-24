@@ -253,7 +253,16 @@ def fuse(lexical, dense, complete):
 
 
 def rank(
-    db, matrix, query_vector, include_all, limit, *, dedupe=False, edition=None, hybrid_query=None
+    db,
+    matrix,
+    query_vector,
+    include_all,
+    limit,
+    *,
+    dedupe=False,
+    edition=None,
+    hybrid_query=None,
+    evidence=False,
 ):
     """Rank by cosine, optionally fusing by passage ID before resolving citations."""
     np = numpy()
@@ -274,6 +283,11 @@ def rank(
     # Interleave the independently ranked phrasings. Cosines across languages
     # can have different baselines, so a global maximum can bury one language.
     order = np.argsort(-values[ids - 1], axis=0, kind="stable")
+    # Compare with a fixed depth before truncation so --limit 1 works too.
+    baseline = None
+    if evidence and len(ids):
+        offsets = order[min(4, len(ids) - 1)]
+        baseline = values[ids[offsets] - 1, np.arange(values.shape[1])]
     depth = limit if hybrid_query is None else max(limit, FUSION_DEPTH)
     if not dedupe:
         order = order[:depth]
@@ -311,6 +325,7 @@ def rank(
             query_indices=matched if values.shape[1] > 1 else None,
             ranks=ranks,
             reader=reader,
+            similarity=(values, baseline) if baseline is not None else None,
         )
     )
 
@@ -328,6 +343,7 @@ def search(
     fmt=DEFAULT_FORMAT,
     hybrid=False,
     encoder=None,
+    evidence=False,
 ):
     np = numpy()
     path = root / FORMATS[fmt]
@@ -353,6 +369,7 @@ def search(
                 dedupe=dedupe,
                 edition=edition,
                 hybrid_query=" ".join([query, *expand]) if hybrid else None,
+                evidence=evidence,
             )
     except sqlite3.DatabaseError as exc:
         raise ValueError("Invalid semantic index. Repeat build with --model") from exc

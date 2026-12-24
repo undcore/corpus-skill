@@ -108,12 +108,96 @@ class ContextTests(unittest.TestCase):
                 [json.loads(x)["text"] for x in body.splitlines()], [h["snippet"] for h in hits[:n]]
             )
 
+    def test_evidence_assessment_keeps_alternatives_and_rejects_weak_leads(self):
+        def hit(text, cosine, gap):
+            return dict(
+                source="a",
+                snippet=text,
+                location=None,
+                body_line=1,
+                evidence="extracted",
+                status="ok",
+                score=0.2,
+                semantic_rank=1,
+                _signals=[(cosine, gap)],
+            )
+
+        weak = hit("Clouds over Manila", 0.74, 0.01)
+        strong = hit("Lemon cake needs flour", 0.80, 0.06)
+        opts = dict(query="레몬 케이크", mode="hybrid", budget=512, count=len)
+        output, stats = context.pack([weak], **opts, evidence="auto")
+        self.assertEqual(output, "")
+        self.assertEqual(stats["evidence"], "insufficient")
+        self.assertEqual(stats["filtered"], 1)
+        self.assertFalse(
+            context.pack([hit("마닐라의 구름", 0.74, 0.1)], **opts, evidence="auto")[0]
+        )
+        self.assertTrue(context.pack([weak], **opts, evidence="off")[0])
+        for mode in ("semantic", "hybrid"):
+            output, stats = context.pack([strong, weak], **{**opts, "mode": mode}, evidence="auto")
+            self.assertEqual(json.loads(output)["text"], strong["snippet"])
+            self.assertNotIn("_signals", output)
+            self.assertEqual(stats["evidence"], "supported")
+            self.assertEqual(stats["used"], len(output))
+        output, _ = context.pack([weak], **opts, evidence="auto", expand=["Manila"])
+        self.assertEqual(json.loads(output)["text"], weak["snippet"])
+
+    def test_auto_compacts_direct_hits_and_drops_partial_tail(self):
+        hit = dict(
+            source="log",
+            snippet="preface " * 40 + "station closure notice today " + "end " * 90,
+            location=None,
+            body_line=1,
+            status="ok",
+            evidence="extracted",
+        )
+        tail = dict(hit, snippet="station notice")
+        args = ([hit, tail], "station closure notice", "bm25", 1000, len)
+        body, stats = context.pack(*args, evidence="auto")
+        self.assertIn("station closure notice", json.loads(body)["text"])
+        self.assertEqual(stats["filtered"], 1)
+        self.assertLess(len(body), len(context.pack(*args, evidence="off")[0]))
+        self.assertEqual(context.pack([], *args[1:], evidence="auto")[1]["evidence"], "no_matches")
+        self.assertFalse(
+            context.pack(
+                [dict(hit, snippet="the weather is mild")],
+                "What is the orbital period?",
+                "bm25",
+                512,
+                len,
+                evidence="auto",
+            )[0]
+        )
+
+    def test_repeated_query_keeps_explanation_beyond_heading(self):
+        hit = dict(
+            source="a",
+            snippet="station closure notice\n"
+            + "details " * 40
+            + "station closure notice effective Wednesday",
+            location=None,
+            body_line=1,
+            status="ok",
+            evidence="extracted",
+        )
+        for mode in ("bm25", "hybrid"):
+            out, _ = context.pack([hit], "station closure notice", mode, 1000, len, evidence="auto")
+            self.assertIn("Wednesday", json.loads(out)["text"])
+
     def test_byte_budget_without_optional_packages_or_network(self):
         with patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": str(self.root / "empty")}):
             text, stats = self.call("context", "일정", "--budget", "1", "--stats")
             self.assertEqual(text, "")
             self.assertEqual(
-                json.loads(stats), dict(budget=1, encoding="bytes", used=0, passages=0)
+                json.loads(stats),
+                dict(
+                    budget=1,
+                    encoding="bytes",
+                    used=0,
+                    passages=0,
+                    evidence="budget_too_small",
+                    filtered=0,
+                ),
             )
             with self.assertRaisesRegex(ValueError, "fetch-tokenizer"):
                 self.call("context", "일정", "--encoding", "o200k_base")

@@ -20,6 +20,7 @@ FIELDS = {
     "limit": int,
     "budget": int,
     "encoding": str,
+    "evidence": str,
     "expand": list,
     "edition": str,
     "dedupe": bool,
@@ -64,8 +65,10 @@ def request(defaults, data):
     command = data.get("command", "context")
     if command not in {"context", "search"}:
         raise ValueError("Use context or search")
-    if command == "search" and ("budget" in data or "encoding" in data):
-        raise ValueError("Token options require context")
+    if command == "search" and {"budget", "encoding", "evidence"}.intersection(data):
+        raise ValueError("Budget, encoding and evidence require context")
+    if "evidence" in data and data["evidence"] not in ("auto", "off"):
+        raise ValueError("Unknown evidence policy")
     if "encoding" in data and data["encoding"] not in ("bytes", "auto", *context.VOCABS):
         raise ValueError("Unknown encoding")
     args = SimpleNamespace(**{**vars(defaults), **data, "command": command})
