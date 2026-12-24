@@ -87,6 +87,34 @@ class SemanticTests(unittest.TestCase):
         self.assertFalse((self.out / semantic.VECTORS).exists())
         self.assertTrue(self.run_cli("search", "sunset", "--mode", "bm25"))
 
+    def test_vector_slices_follow_shifted_passages_and_removal(self):
+        model = ("--model", str(self.model))
+        self.build(*model)
+        self.note("0.txt", "arrival " * 260)
+        self.note("aa.txt", "new departure")
+        result = self.build(*model)
+        self.assertEqual(result["reused_chunks"], 2)
+        self.assertEqual(result["reused_vectors"], 2)
+        actual = (self.out / semantic.VECTORS).read_bytes()
+        self.build(*model, "--force")
+        self.assertEqual(actual, (self.out / semantic.VECTORS).read_bytes())
+        (self.src / "0.txt").unlink()
+        with (
+            patch.object(semantic, "Encoder", side_effect=AssertionError("encoding")),
+            patch.object(
+                corpus.retrieval.Reader,
+                "_body",
+                side_effect=AssertionError("reading unchanged text"),
+            ),
+        ):
+            report = self.build(*model)
+        self.assertEqual((report["reused_vectors"], report["encoded"]), (3, 0))
+        self.assertEqual(self.search()[0]["source"], "b_v2.txt")
+        self.note("a.txt", "replacement")
+        report = self.build(*model, "--vector-format", "int8")
+        self.assertEqual(report["encoded"], 3)
+        self.assertEqual(self.search()[0]["source"], "b_v2.txt")
+
     def test_format_migration_reuse_and_precision(self):
         model = ("--model", str(self.model))
         with self.assertRaisesRegex(ValueError, "--vector-format"):

@@ -139,7 +139,46 @@ def windows(lines, first, *, offsets=False):
         offset = new_offset
 
 
-def populate(db, root, rows):
+def reuse_documents(db, previous):
+    """Map each verified document to its old contiguous passage range."""
+    db.execute("ATTACH ? AS prior", (previous.resolve().as_uri() + "?mode=ro&immutable=1",))
+    db.execute("CREATE TEMP TABLE moved(old_doc INTEGER PRIMARY KEY, doc INTEGER, delta INTEGER)")
+    return {
+        source: (doc, digest, first, size)
+        for source, doc, digest, first, size in db.execute("""
+            SELECT d.source,d.id,d.digest,coalesce(r.first,1),coalesce(r.size,0)
+            FROM prior.documents d LEFT JOIN
+                (SELECT doc,min(id) first,count(*) size FROM prior.spans GROUP BY doc) r
+            ON d.id=r.doc
+        """)
+    }
+
+
+def copy_terms(db):
+    """Retain fresh-build IDs even when edits shift every subsequent passage."""
+    db.execute("""
+        INSERT INTO spans
+        SELECT s.id+m.delta,m.doc,s.location,s.evidence,s.body_line,s.end_line,
+               s.pos,s.chars,s.size,s.hidden
+        FROM prior.spans s JOIN moved m ON m.old_doc=s.doc
+    """)
+    db.execute("""
+        INSERT INTO sketches SELECT s.* FROM prior.sketches s
+        JOIN documents d ON d.source=s.source JOIN moved m ON d.id=m.doc
+    """)
+    db.execute("CREATE TEMP TABLE remap(old_id INTEGER PRIMARY KEY, id INTEGER)")
+    db.execute("""
+        INSERT INTO remap SELECT s.id,s.id+m.delta
+        FROM prior.spans s JOIN moved m ON m.old_doc=s.doc
+    """)
+    # Stream the old primary key in term order. Only the passage IDs change.
+    db.execute("""
+        INSERT INTO postings SELECT p.term,r.id,p.tf
+        FROM prior.postings p CROSS JOIN remap r ON r.old_id=p.passage
+    """)
+
+
+def populate(db, root, rows, *, previous=None, reuse=(), fallback=None):
     db.executescript("""
         CREATE TABLE documents(id INTEGER PRIMARY KEY, source TEXT, status TEXT, digest BLOB);
         CREATE TABLE spans(
@@ -159,11 +198,25 @@ def populate(db, root, rows):
             PRIMARY KEY(source,scope)
         ) WITHOUT ROWID;
     """)
+    prior = reuse_documents(db, previous) if previous else {}
     count = 0
     for row in rows:
         if row["status"] in EXCLUDED:
             continue
-        raw = (root / row["corpus_md"]).read_bytes()
+        source = row["source"]
+        if source in reuse:
+            old_doc, digest, first, length = prior[source]
+            doc = db.execute(
+                "INSERT INTO documents(source,status,digest) VALUES(?,?,?)",
+                (source, row["status"], digest),
+            ).lastrowid
+            db.execute("INSERT INTO moved VALUES(?,?,?)", (old_doc, doc, count + 1 - first))
+            count += length
+            continue
+        path = root / row["corpus_md"]
+        if fallback is not None and not path.exists():
+            path = fallback / row["corpus_md"]
+        raw = path.read_bytes()
         body = body_lines(raw)
         doc = db.execute(
             "INSERT INTO documents(source,status,digest) VALUES(?,?,?)",
@@ -211,15 +264,33 @@ def populate(db, root, rows):
                     ((term, count, freq) for term, freq in tf.items()),
                 )
         editions.store(db, row["source"], parts)
+    if previous:
+        copy_terms(db)
     # Cover the length statistics query without scanning large passage bodies.
     db.execute("CREATE INDEX passage_lengths ON spans(hidden, size)")
     db.commit()
     return count
 
 
-def build_index(root, rows):
+def build_index(root, rows, *, fallback=None):
     with closing(sqlite3.connect(root / INDEX)) as db:
-        return populate(db, root, rows)
+        db.execute("PRAGMA cache_size=-32768")
+        return populate(db, root, rows, fallback=fallback)
+
+
+def refresh_index(root, rows, previous, reuse):
+    with closing(sqlite3.connect(root / INDEX, uri=True)) as db:
+        db.execute("PRAGMA cache_size=-32768")
+        count = populate(db, root, rows, previous=previous, reuse=reuse)
+        # Zero-based vector slices, in new document order. Never persist this map.
+        ranges = {
+            doc: (start - delta, start, length)
+            for doc, delta, start, length in db.execute("""
+                SELECT s.doc,m.delta,min(s.id)-1,count(*) FROM spans s
+                JOIN moved m ON m.doc=s.doc GROUP BY s.doc,m.delta ORDER BY s.doc
+            """)
+        }
+        return count, ranges
 
 
 def proximity(snippet, terms):
@@ -240,18 +311,20 @@ def proximity(snippet, terms):
 class Reader:
     """Resolve a small working set of verified Markdown bodies per search or build."""
 
-    def __init__(self, db, root=None):
+    def __init__(self, db, root=None, *, fallback=None):
         self.db = db
         self.legacy = any(col[1] == "snippet" for col in db.execute("PRAGMA table_info(passages)"))
         root = root or Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
-        self.body = lru_cache(maxsize=8)(partial(self._body, db, root))
+        self.body = lru_cache(maxsize=8)(partial(self._body, db, root, fallback))
 
     @staticmethod
-    def _body(db, root, doc):
+    def _body(db, root, fallback, doc):
         source, digest = db.execute(
             "SELECT source,digest FROM documents WHERE id=?", (doc,)
         ).fetchone()
         path = root / md_name(source)
+        if fallback is not None and not path.exists():
+            path = fallback / md_name(source)
         if not path.is_file() or linked(path.parent) or linked(path):
             raise ValueError(f"Output changed: {path.name}")
         raw = path.read_bytes()
@@ -259,14 +332,15 @@ class Reader:
             raise ValueError(f"Output changed: {path.name}")
         return "\n".join(body_lines(raw))
 
-    def all_texts(self):
+    def all_texts(self, skip_docs=()):
         if self.legacy:
             yield from map(tuple, self.db.execute("SELECT id,snippet FROM passages ORDER BY id"))
         else:
             for i, doc, pos, chars in self.db.execute(
                 "SELECT id,doc,pos,chars FROM spans ORDER BY id"
             ):
-                yield i, self.body(doc)[pos : pos + chars]
+                if doc not in skip_docs:
+                    yield i, self.body(doc)[pos : pos + chars]
 
     def hit(self, passage):
         fields = "snippet" if self.legacy else "doc,pos,chars"

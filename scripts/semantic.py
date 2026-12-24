@@ -166,32 +166,48 @@ def connect(index):
     return sqlite3.connect(index.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
 
 
-def passages(index):
+def passages(index, *, fallback=None, skip_docs=()):
     with closing(connect(index)) as db:
-        for row, snippet in retrieval.Reader(db).all_texts():
+        for row, snippet in retrieval.Reader(db, fallback=fallback).all_texts(skip_docs):
             yield row - 1, snippet
 
 
-def build(index, target, model, previous=None, *, progress=None):
+def build(index, target, model, previous=None, *, progress=None, fallback=None, ranges=None):
     """Reuse identical encodings or quantize pristine float32 rows once."""
     np = numpy()
     dtype = dtype_for(target)
     width = DIM * dtype.itemsize
     cache = {}
     old = None
+    blocks = {}
     if previous:
         old_index, old_file = previous
         old_dtype = dtype_for(old_file)
         if old_dtype == dtype or old_dtype.kind == "f":
-            for row, snippet in passages(old_index):
-                cache[hashlib.sha256(snippet.encode()).digest()] = row
-            if cache:
+            if old_dtype == dtype and ranges:
+                blocks = ranges
+            if blocks or old_file.stat().st_size:
                 old = np.memmap(old_file, mode="r", dtype=old_dtype).reshape(-1, DIM)
+            # Deletion-only refreshes need no passage text at all. For edits
+            # keep the content cache so new copies still reuse old vectors.
+            with closing(connect(index)) as db:
+                total = db.execute("SELECT count(*) FROM passages").fetchone()[0]
+            if total > sum(n for _, _, n in blocks.values()):
+                for row, snippet in passages(old_index):
+                    cache[hashlib.sha256(snippet.encode()).digest()] = row
     pending = {}
     count = 0
     with target.open("wb") as stream:
-        for row, snippet in passages(index):
-            if row != count:
+        for start, dest, length in blocks.values():
+            if start < 0 or start + length > len(old):
+                raise ValueError("Vector index size mismatch")
+            stream.seek(dest * width)
+            stream.write(old[start : start + length].tobytes())
+            count += length
+        for row, snippet in passages(index, fallback=fallback, skip_docs=blocks):
+            if blocks:
+                stream.seek(row * width)
+            elif row != count:
                 raise ValueError("Non-contiguous passage IDs")
             count += 1
             key = hashlib.sha256(snippet.encode()).digest()
@@ -203,6 +219,8 @@ def build(index, target, model, previous=None, *, progress=None):
             else:
                 pending.setdefault(snippet, []).append(row)
                 stream.write(bytes(width))
+    if blocks and (count != total or target.stat().st_size != count * width):
+        raise ValueError("Non-contiguous passage IDs")
     if pending:
         encoder = Encoder(model)
         ordered = sorted(pending, key=len)

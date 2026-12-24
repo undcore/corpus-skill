@@ -154,7 +154,7 @@ corpus search --out ../corpus --mode bm25 "유전 알고리즘" --expand "geneti
 - `--mode bm25` ranks passages matching any query term. It normalizes Unicode and case, splits Hangul into overlapping syllable pairs and indexes other words and numbers. This helps match variations such as `연구계획서` and `연구 계획서`. Add related terms with repeated `--expand` options. Translation and synonym inference are manual.
 - As of v0.2.1 the top 32 BM25 candidates receive a proximity boost when all distinct query tokens occur together, in any order. Shorter spans earn a larger boost. This includes terms supplied via `--expand`. Partial matches keep their BM25 score. The candidate pool stays fixed when you change `--limit`.
 - Each result includes a `score` (higher ranks first), `snippet`, original `source`, `location` when available, `evidence`, and the Markdown body range `body_line` through `end_line`. Scores are relative to one query, not probabilities. Passages cover at most 900 characters with 100 characters of overlap within a section. Page, slide, OCR and transcript boundaries stay separate. A source can contribute multiple hits.
-- `build` creates a private `SEARCH.sqlite3` with passage offsets, citation metadata and term counts. It reuses the index on unchanged builds and recreates it after changes. BM25 checks the index hash and the Markdown files it reads. Run `verify` for a full audit.
+- `build` creates a private `SEARCH.sqlite3` with passage offsets, citation metadata and term counts. It reuses the index when inputs are unchanged and carries forward compatible document data on edits. BM25 checks the index hash and the Markdown files it reads. Run `verify` for a full audit.
 - Existing v0.2.0 indexes get the new ranking immediately. Repeat the original `build` command once to add a SQLite index for faster passage length statistics. Older v0.1.3 corpora work in memory until you rebuild and can require substantial memory.
 
 ### Group similar documents and select an edition
@@ -225,7 +225,17 @@ archive/internal/*
 
 ## Refresh and review
 
-Repeat the build command with the same conversion flags. The tool hashes all included files and reuses matching extractions when configuration and code agree. It updates duplicate references and prunes generated copies for deleted, renamed or newly excluded sources. Use `--force` after external parser upgrades. Use one writer per corpus and allow room for a staged copy. Manually changed outputs block refresh. Preserve edits and rebuild in a new directory if interrupted.
+Repeat the original `build` command with the same conversion flags and model. Refresh is automatic. The CLI still hashes the sources and checks managed outputs, so even a same-size edit with an unchanged timestamp is detected. It updates duplicate references and removes stale results for deleted, renamed or newly excluded sources.
+
+| Build field | Meaning |
+| --- | --- |
+| `index_mode` | `unchanged` keeps the search database, `incremental` copies compatible rows into a staged database, `full` regenerates the lexical index. |
+| `reused` / `reused_chunks` | Source extractions and passage records reused, respectively. |
+| `encoded` / `reused_vectors` | Distinct texts embedded and existing vector rows reused in a vector build. |
+
+An unchanged repeat skips staging and writes once the current state has been recorded. A first refresh can update metadata. Small edits reuse verified Markdown in place, term frequencies, citation offsets and duplicate sketches. Passage IDs and vector positions follow the same order as a clean build. Removing documents alone can copy the remaining vector blocks without encoding. Edits still involve reading and writing index data, so refresh time also depends on corpus size.
+
+Compatible v0.3.5 outputs can be refreshed directly. A different extraction environment, changed conversion options or an unknown index revision may require more work. Use `--force` after external parser upgrades. Use one writer per corpus and allow room for staged indexes. Manual output edits block refresh. Preserve edits and rebuild in a new directory if interrupted.
 
 - `INDEX.md` links to individual Markdown files. `MANIFEST.jsonl` maps sources to outputs. `COVERAGE.md` lists statuses and warnings.
 - `verify` checks the current included file set, source hashes and generated file hashes. A clean result does not establish extraction accuracy. Build returns 1 for failed or unsupported files while retaining the report. Inspect partial and review statuses even when the exit code is zero.

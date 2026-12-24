@@ -20,4 +20,4 @@ For multiple questions on the same vector corpus, a caller that can keep a subpr
 
 ## Maintain the collection
 
-For ingestion, use `corpus doctor`, then `corpus build --src SOURCE --out CORPUS` and `corpus verify --src SOURCE --out CORPUS`. Keep the private output separate from sources and the skill. Preserve original options on refresh. Inspect coverage and review warnings. Verify confirms file integrity only. See [setup and formats](README.md) for optional tokenizers, document tools, OCR, model setup and exclusions.
+For ingestion, use `corpus doctor`, then `corpus build --src SOURCE --out CORPUS` and `corpus verify --src SOURCE --out CORPUS`. Keep the private output separate from sources and the skill. Repeat the original build with the same options and model to refresh automatically. Check `index_mode`, `reused_chunks` and, for vectors, `encoded` before considering a forced rebuild. Inspect coverage and review warnings. Verify confirms file integrity only. See [setup and formats](README.md) for optional tokenizers, document tools, OCR, model setup and exclusions.

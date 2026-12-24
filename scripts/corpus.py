@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 from collections import Counter
@@ -37,6 +36,24 @@ STATE = ".corpus-state.json"
 MANIFEST = "MANIFEST.jsonl"
 BAD = retrieval.REVIEW
 UTF = "utf-8"
+
+# v0.3.5 wrote hashes of whole modules (LF release or CRLF checkout).
+# Its extractor and SQLite layout are compatible. Still require matching
+# parsers/editions and all conversion settings. Unknown revisions rebuild.
+PRIOR_BUILDER = {
+    "4f4ea9766a9aebca80dc47e0995f1e045a1c82687f094e690c5976025095579f",
+    "c55f3c9400be65eafea6fb6cbc53d7592935e72c814327f0509a8d1e40a1751a",
+}
+PRIOR_RETRIEVAL = {
+    "35ab1aee0ff968aada75aff0c92ee379b2d3027e4c08f70b23c8506f6a25f19f",
+    "c129b6ad27fa8acdf3a8180267b542e50b775ff70328646d5b1419b84f1947e0",
+}
+
+
+def compatible(old, current, prior):
+    return old == current or (
+        isinstance(old, list) and len(old) == 2 and old[0] in prior and old[1] == current[1]
+    )
 
 
 def dump(value):
@@ -275,6 +292,23 @@ def embedding_progress(done, total):
         print(f"Embedded {done}/{total} distinct passages", file=sys.stderr, flush=True)
 
 
+def unchanged_summary(rows, skipped, chunks, fmt):
+    summary = dict(
+        files=len(rows),
+        skipped=skipped,
+        chunks=chunks,
+        reused=len(rows),
+        removed=0,
+        statuses=dict(Counter(r["status"] for r in rows)),
+        review_images=len({item["img_sha"] for r in rows for item in r.get("review", [])}),
+        index_mode="unchanged",
+        reused_chunks=chunks,
+    )
+    if fmt:
+        summary.update(vector_format=fmt, vectors=chunks, encoded=0, reused_vectors=chunks)
+    return summary
+
+
 def build(args, src, out, meta, old):
     existing = semantic.stored_format(meta)
     fmt = args.vector_format or meta.get("vector_format", semantic.DEFAULT_FORMAT)
@@ -329,6 +363,39 @@ def build(args, src, out, meta, old):
         for key, sha in zip(files, pool.map(p.sha256_of, files.values())):
             jobs.append((key, sha, first.get(sha)))
             first.setdefault(sha, key)
+    previous = meta.get("outputs", {})
+    saved = meta.get("config", {})
+    same_config = compatible(saved.get("code"), config["code"], PRIOR_BUILDER) and (
+        dict(saved, code=config["code"]) == config
+    )
+    index = retrieval.INDEX
+    index_code = [p.sha256_of(Path(m.__file__)) for m in (retrieval, retrieval.editions)]
+    can_reuse = index in previous and compatible(
+        meta.get("index_code"), index_code, PRIOR_RETRIEVAL
+    )
+    reused = {
+        key
+        for key, sha, dup in jobs
+        if not args.force
+        and same_config
+        and (prev := old.get(key))
+        and prev["sha256"] == sha
+        and prev.get("duplicate_of") == dup
+        and prev["status"] not in {"failed", "unsupported"}
+    }
+    unchanged = can_reuse and len(reused) == len(files) and list(old) == list(files)
+    reusable = existing and meta.get("embedding") == semantic.MODEL_ID
+    keep_vectors = unchanged and model and reusable and existing == fmt
+    if (
+        unchanged
+        and (keep_vectors or (not model and not existing))
+        and args.exclude == meta.get("exclude")
+        and args.include_sqlite == meta.get("include_sqlite")
+        and skipped == meta.get("skipped")
+    ):
+        # load() already checked every output. No staging or writes on a no-op.
+        print(dump(unchanged_summary(old.values(), skipped, meta["chunks"], existing)))
+        return 0
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".corpus-") as temp:
         stage = Path(temp)
@@ -337,49 +404,41 @@ def build(args, src, out, meta, old):
 
         def process(job):
             key, sha, dup = job
-            prev = old.get(key)
-            if (
-                not args.force
-                and config == meta.get("config")
-                and prev
-                and prev["sha256"] == sha
-                and prev.get("duplicate_of") == dup
-                and prev["status"] not in {"failed", "unsupported"}
-            ):
-                shutil.copy2(out / prev["corpus_md"], stage / prev["corpus_md"])
-                return prev, True
-            return extract(files[key], key, sha, dup, args, stage), False
+            return extract(files[key], key, sha, dup, args, stage)
 
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            results = list(pool.map(process, jobs))
-        rows = [row for row, _ in results]
+            pending = [job for job in jobs if job[0] not in reused]
+            changed = {r["source"]: r for r in pool.map(process, pending)}
+        rows = [old[k] if k in reused else changed[k] for k in files]
+        kept = {old[k]["corpus_md"] for k in reused}
         for row in rows:
             for item in row.get("review", []):
                 rel = "review/" + item["img_sha"] + ".img"
-                if not (stage / rel).exists():
-                    shutil.copy2(out / rel, stage / rel)
-                if p.sha256_of(stage / rel) != item["img_sha"]:
+                if (stage / rel).exists():
+                    sha = p.sha256_of(stage / rel)
+                else:
+                    kept.add(rel)
+                    sha = previous.get(rel)
+                if sha != item["img_sha"]:
                     raise ValueError("Review image mismatch")
         summary = reports(stage, rows, skipped)
-        index = retrieval.INDEX
-        index_code = [p.sha256_of(Path(m.__file__)) for m in (retrieval, retrieval.editions)]
-        unchanged = (
-            index_code == meta.get("index_code")
-            and index in meta["outputs"]
-            and list(old) == list(files)
-            and all(hit for _, hit in results)
-        )
+        ranges = {}
         if unchanged:
-            shutil.copy2(out / index, stage / index)
+            kept.add(index)
             chunks = meta["chunks"]
+            summary.update(index_mode="unchanged", reused_chunks=chunks)
+        elif can_reuse and reused:
+            chunks, ranges = retrieval.refresh_index(stage, rows, out / index, reused)
+            copied = sum(length for _, _, length in ranges.values())
+            summary.update(index_mode="incremental", reused_chunks=copied)
         else:
-            chunks = retrieval.build_index(stage, rows)
+            chunks = retrieval.build_index(stage, rows, fallback=out if reused else None)
+            summary.update(index_mode="full", reused_chunks=0)
         summary["chunks"] = chunks
         if model:
-            reusable = existing and meta.get("embedding") == semantic.MODEL_ID
             summary["vector_format"] = fmt
-            if unchanged and reusable and existing == fmt:
-                shutil.copy2(out / filename, stage / filename)
+            if keep_vectors:
+                kept.add(filename)
                 summary.update(vectors=chunks, encoded=0, reused_vectors=chunks)
             else:
                 previous_vectors = (
@@ -387,14 +446,17 @@ def build(args, src, out, meta, old):
                 )
                 summary.update(
                     semantic.build(
-                        stage / index,
+                        (out if unchanged else stage) / index,
                         stage / filename,
                         model,
                         previous_vectors,
                         progress=embedding_progress,
+                        fallback=out if reused and not unchanged else None,
+                        ranges=ranges,
                     )
                 )
-        outputs = inventory(stage)
+        outputs = {name: previous[name] for name in kept}
+        outputs.update(inventory(stage))
         state = dict(
             format=1,
             chunks=chunks,
@@ -403,13 +465,13 @@ def build(args, src, out, meta, old):
             include_sqlite=args.include_sqlite,
             config=config,
             exclude=args.exclude,
+            skipped=skipped,
             outputs=outputs,
         )
         if model:
             state["embedding"] = semantic.MODEL_ID
             state["vector_format"] = fmt
         write(stage / STATE, dump(state) + "\n")
-        previous = meta.get("outputs", {})
         if out.exists() and inventory(out) != previous:
             raise ValueError("Output changed during build")
         out.mkdir(exist_ok=True)
@@ -421,7 +483,7 @@ def build(args, src, out, meta, old):
             (out / name).unlink()
         (stage / STATE).replace(out / STATE)
         summary.update(
-            reused=sum(hit for _, hit in results),
+            reused=len(reused),
             removed=len(old.keys() - files.keys()),
         )
         print(dump(summary))

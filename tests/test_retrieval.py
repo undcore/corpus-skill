@@ -3,6 +3,7 @@
 import io
 import json
 import math
+import os
 import sqlite3
 import sys
 import tempfile
@@ -43,6 +44,89 @@ class RetrievalTests(unittest.TestCase):
 
     def note(self, name, value):
         (self.src / name).write_text(value, encoding="utf-8")
+
+    def test_unchanged_build_skips_staging_but_checks_content(self):
+        self.note("note.txt", "before")
+        initial = self.call("build")[0]
+        self.assertEqual(initial["index_mode"], "full")
+        with patch.object(c.tempfile, "TemporaryDirectory", side_effect=AssertionError("stage")):
+            result = self.call("build")[0]
+        self.assertEqual((result["index_mode"], result["reused_chunks"]), ("unchanged", 1))
+        path = self.src / "note.txt"
+        stamp = path.stat().st_mtime_ns
+        self.note("note.txt", "edited")
+        os.utime(path, ns=(stamp, stamp))
+        self.assertEqual(self.call("build")[0]["reused"], 0)
+        self.assertTrue(self.ranked("edited"))
+        (self.out / c.md_name("note.txt")).write_text("manual edit")
+        with self.assertRaisesRegex(ValueError, "Output changed"):
+            self.call("build")
+
+    def test_incremental_rows_match_fresh_build_after_shifts(self):
+        self.note("a.txt", "obsolete")
+        self.note("b.txt", "first marker " * 250)
+        self.note("c.txt", "station words")
+        self.note("d.txt", "unchanged notes " * 150)
+        self.note("empty.txt", "...")
+        self.note("copy.txt", "station words")
+        self.call("build")
+        (self.src / "a.txt").unlink()
+        self.note("aa.txt", "new 구절 " * 500)
+        self.note("c.txt", "revision")
+        with patch.object(r.editions, "store", wraps=r.editions.store) as store:
+            result = self.call("build")[0]
+        self.assertEqual(result["index_mode"], "incremental")
+        self.assertGreater(result["reused_chunks"], 1)
+        self.assertEqual(
+            {call.args[1] for call in store.call_args_list}, {"aa.txt", "c.txt", "copy.txt"}
+        )
+        self.assertFalse(self.ranked("obsolete"))
+        self.assertEqual(self.ranked("station")[0]["source"], "copy.txt")
+
+        def snapshot():
+            db = sqlite3.connect(self.out / r.INDEX)
+            try:
+                return [
+                    db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
+                    for table in ("documents", "spans", "postings", "sketches")
+                ]
+            finally:
+                db.close()
+
+        actual = snapshot()
+        self.assertEqual(self.call("build", "--force")[0]["index_mode"], "full")
+        self.assertEqual(actual, snapshot())
+
+    def test_refresh_failure_preserves_output_and_incompatible_index_rebuilds(self):
+        self.note("a", "original")
+        self.note("b", "retained")
+        self.call("build")
+        before = c.inventory(self.out)
+        self.note("a", "latest")
+        with patch.object(r, "copy_terms", side_effect=ValueError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                self.call("build")
+        self.assertEqual(before, c.inventory(self.out))
+        self.assertTrue(self.ranked("original"))
+        state = self.out / c.STATE
+        meta = json.loads(state.read_text(encoding="utf8"))
+        meta["index_code"] = ["unknown", "version"]
+        c.write(state, c.dump(meta))
+        result = self.call("build")[0]
+        self.assertEqual((result["index_mode"], result["reused"]), ("full", 1))
+        self.assertTrue(self.ranked("retained"))
+        self.assertTrue(self.ranked("latest"))
+
+    def test_saved_exclusions_and_skipped_count_refresh_without_reindexing(self):
+        self.note("one.txt", "doc")
+        self.call("build")
+        self.note("skip.txt", "omitted")
+        report = self.call("build", "--exclude", "skip.txt")[0]
+        self.assertEqual((report["skipped"], report["index_mode"]), (1, "unchanged"))
+        self.assertEqual(self.call("build")[0]["skipped"], 1)
+        (self.src / "skip.txt").unlink()
+        self.assertEqual(self.call("build")[0]["skipped"], 0)
+        self.assertIn("roots: 0", (self.out / "COVERAGE.md").read_text(encoding="utf8"))
 
     def test_compact_offsets_across_unicode_and_line_endings(self):
         source = "mixed.txt"
