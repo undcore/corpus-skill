@@ -161,7 +161,7 @@ class CorpusTests(unittest.TestCase):
         (self.src / "bad.hwpx").write_bytes(b"invalid")
         (self.src / "old.doc").write_bytes(b"legacy")
         (self.src / "modern.docx").write_bytes(b"modern")
-        with patch.object(p, "PANDOC", None):
+        with patch.object(p, "pandoc_path", return_value=None):
             result = self.call(code=1)[0]
         self.assertEqual(result["statuses"], {"failed": 1, "unsupported": 2})
         self.call("verify")
@@ -208,11 +208,11 @@ class CorpusTests(unittest.TestCase):
             with patch.object(p.shutil, "which", return_value="preferred"):
                 self.assertEqual(p.find_tool(("tool",), ("Example/tool.exe",)), "preferred")
 
-    @unittest.skipUnless(p.PANDOC and p.SOFFICE, "LibreOffice and Pandoc optional")
+    @unittest.skipUnless(p.pandoc_path() and p.SOFFICE, "LibreOffice and Pandoc optional")
     def test_legacy_doc_round_trip(self):
         source = self.root / "회의록 원본.docx"
         code, _, err = p.run(
-            [p.PANDOC, "-f", "markdown", "-t", "docx", "-o", str(source)],
+            [p.pandoc_path(), "-f", "markdown", "-t", "docx", "-o", str(source)],
             input_bytes="회의 결과 승인 2026\n\nArchive record 7824".encode(),
         )
         self.assertEqual(code, 0, err)
@@ -242,7 +242,7 @@ class CorpusTests(unittest.TestCase):
         (self.src / "fake.doc").write_bytes(b"fixture")
         with (
             patch.object(p, "SOFFICE", "soffice"),
-            patch.object(p, "PANDOC", "pandoc"),
+            patch.object(p, "pandoc_path", return_value="pandoc"),
             patch.object(p, "TESSERACT", None),
             patch.object(p, "run", return_value=(42, b"", "sensitive path")),
         ):
@@ -324,11 +324,11 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(self.ocr_hit(query)["location"], "page 1")
         self.call("verify")
 
-    @unittest.skipUnless(p.PANDOC, "Pandoc optional")
+    @unittest.skipUnless(p.pandoc_path(), "Pandoc optional")
     def test_docx(self):
         doc = self.src / "문서.docx"
         code, _, _ = p.run(
-            [p.PANDOC, "-f", "markdown", "-t", "docx", "-o", str(doc)],
+            [p.pandoc_path(), "-f", "markdown", "-t", "docx", "-o", str(doc)],
             input_bytes="문서 내용".encode(),
         )
         self.assertEqual(code, 0)

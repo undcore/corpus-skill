@@ -8,7 +8,7 @@ package-dir = {corpus_skill = "scripts"}
 
 [project]
 name = "corpus-skill"
-version = "0.3.7"
+version = "0.4.0"
 description = "Local corpus CLI for search, indexing and token-budgeted evidence with citations"
 readme = "README.md"
 license = "MIT"
@@ -27,6 +27,10 @@ corpus-skill = "corpus_skill.corpus:cli_entry"
 [project.optional-dependencies]
 tokens = ["tiktoken>=0.9,<0.15"]
 semantic = ["numpy>=1.24", "onnxruntime>=1.18", "tokenizers>=0.21,<1"]
+pdf = ["pypdf>=5"]
+hwp = ["olefile>=0.47"]
+ocr = ["Pillow>=10"]
+pandoc = ["pypandoc-binary>=1.15"]
 documents = ["olefile>=0.47", "pypdf>=5", "pypandoc-binary>=1.15", "Pillow>=10"]
 
 [tool.ruff]

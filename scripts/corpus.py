@@ -42,14 +42,20 @@ MANIFEST = "MANIFEST.jsonl"
 BAD = retrieval.REVIEW
 UTF = "utf-8"
 
-# v0.3.5 wrote hashes of whole modules (LF release or CRLF checkout).
-# Its extractor and SQLite layout are compatible. Still require matching
-# parsers/editions and all conversion settings. Unknown revisions rebuild.
+# Released v0.3.5–7 hashes (LF release or CRLF checkout). v0.4.0 changes
+# tool discovery and missing-dependency diagnostics, not successful extracts.
+# Invalidate this allowlist when extraction semantics change.
 PRIOR_BUILDER = {
+    "845dd4344cec01154bd61d22abd17fffaecf76812233aa01dceaedf439c4d3c2",
+    "adaaa48c2918a4d0b2da8320e102322a76e52c175bbeaadf195905447eb73b66",
     "cf1abb9cbb1c9a3d2c95e3bc09111991cb8240edce0d29e6bc322e85935916b6",
     "d56ed6296a506f289d570a63638e118df0dd58d93ea7be21556f20ef319ca01c",
     "4f4ea9766a9aebca80dc47e0995f1e045a1c82687f094e690c5976025095579f",
     "c55f3c9400be65eafea6fb6cbc53d7592935e72c814327f0509a8d1e40a1751a",
+}
+PRIOR_PARSERS = {
+    "8112c8ed6bca686e3f8b43d321c13e3943e21f4f6a6645e48f3c3bff39f3f795",
+    "e2f45f29ac91302538dc885372b6482f7ce1a5a3822f3d0ca66cb017d0cb313a",
 }
 PRIOR_RETRIEVAL = {
     "35ab1aee0ff968aada75aff0c92ee379b2d3027e4c08f70b23c8506f6a25f19f",
@@ -57,9 +63,12 @@ PRIOR_RETRIEVAL = {
 }
 
 
-def compatible(old, current, prior):
+def compatible(old, current, prior, prior_helpers=()):
     return old == current or (
-        isinstance(old, list) and len(old) == 2 and old[0] in prior and old[1] == current[1]
+        isinstance(old, list)
+        and len(old) == 2
+        and old[0] in prior
+        and (old[1] == current[1] or old[1] in prior_helpers)
     )
 
 
@@ -141,7 +150,7 @@ def tools():
             pass
     return {
         "python": sys.version.split()[0],
-        "pandoc": bool(p.PANDOC),
+        "pandoc": bool(p.pandoc_path()),
         "pdftotext": bool(p.PDFTOTEXT),
         "pdftoppm": bool(p.PDFTOPPM),
         "soffice": bool(p.SOFFICE),
@@ -420,7 +429,7 @@ def build(args, src, out, meta, old, *, detected=None):
     if only:
         scope = selection(only, files.keys() | old.keys())
     saved = meta.get("config", {})
-    same_config = compatible(saved.get("code"), config["code"], PRIOR_BUILDER) and (
+    same_config = compatible(saved.get("code"), config["code"], PRIOR_BUILDER, PRIOR_PARSERS) and (
         dict(saved, code=config["code"]) == config
     )
     if scope is not None:
@@ -795,19 +804,22 @@ def serve(args, out):
 
 
 def main(argv=None):
-    cli = argparse.ArgumentParser(description=__doc__)
-    sub = cli.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor", help="List available optional tools and OCR languages")
-    vocab = sub.add_parser(
-        "fetch-tokenizer", help="Cache an optional token vocabulary for offline use"
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cli = argparse.ArgumentParser(
+        prog="corpus",
+        description=__doc__,
+        epilog="Try: %(prog)s add ./docs   (keep the output outside ./docs)",
     )
-    vocab.add_argument("--encoding", choices=list(context.VOCABS), default="o200k_base")
-    download = sub.add_parser(
-        "fetch-model", help="Download and verify the pinned multilingual E5 model"
+    cli.add_argument("--help-all", action="help", help="Show all commands and optional tools")
+    sub = cli.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    output = argparse.ArgumentParser(add_help=False)
+    output.add_argument(
+        "--out",
+        type=Path,
+        default=Path(os.getenv("CORPUS_OUT") or "./corpus"),
+        help="Corpus directory (CORPUS_OUT or ./corpus)",
     )
-    download.add_argument("--model", type=Path, required=True)
-    make = sub.add_parser("build", help="Create or refresh a managed corpus")
-    check = sub.add_parser("verify", help="Compare the source and output hashes")
+    make = argparse.ArgumentParser(add_help=False)
     find = argparse.ArgumentParser(add_help=False)
     vectors = make.add_mutually_exclusive_group()
     vectors.add_argument(
@@ -824,10 +836,6 @@ def main(argv=None):
     find.add_argument(
         "--model", type=Path, help="Local E5 model directory for semantic or hybrid search"
     )
-    for cmd in (make, check):
-        cmd.add_argument("--out", type=Path, required=True)
-    for cmd in (make, check):
-        cmd.add_argument("--src", type=Path, required=True)
     make.add_argument(
         "--exclude",
         action="append",
@@ -837,7 +845,7 @@ def main(argv=None):
     make.add_argument(
         "--preview", action="store_true", help="List included paths without extracting or writing"
     )
-    make.add_argument("--ocr", action="store_true")
+    make.add_argument("--ocr", action="store_true", help="Run local Tesseract where supported")
     make.add_argument(
         "--include-sqlite", action="store_true", help="Include offline SQLite schema and counts"
     )
@@ -848,7 +856,7 @@ def main(argv=None):
         help="Reviewed Markdown files named by image SHA-256",
     )
     make.add_argument("--legacy-doc", action="store_true", help="Allow local LibreOffice for .doc")
-    make.add_argument("--workers", type=int, default=4)
+    make.add_argument("--workers", type=int, default=4, help="Extraction threads (default 4)")
     make.add_argument("--force", action="store_true", help="Reparse all included sources")
     scope = make.add_mutually_exclusive_group()
     scope.add_argument(
@@ -890,23 +898,16 @@ def main(argv=None):
     find.add_argument(
         "--edition", help="Filter ranked results by a filename label or exact relative source path"
     )
-    raw = sub.add_parser(
-        "search", parents=[find], help="Retrieve raw JSON Lines (literal by default)"
-    )
+    add = sub.add_parser("add", parents=[output, make], help="Index or refresh one source folder")
+    add.add_argument("src", type=Path, metavar="FOLDER")
+    raw = sub.add_parser("search", parents=[output, find], help="Find matching lines (JSON Lines)")
     raw.add_argument("query")
-    raw.add_argument("--out", type=Path, required=True)
-    compact = argparse.ArgumentParser(add_help=False, parents=[find])
+    compact = argparse.ArgumentParser(add_help=False, parents=[output, find])
     compact.add_argument(
         "--evidence",
         choices=["auto", "off"],
         default="auto",
         help="Filter weak ranked context locally (default auto), or use legacy packing (off)",
-    )
-    compact.add_argument(
-        "--out",
-        type=Path,
-        default=Path(os.getenv("CORPUS_OUT", "./corpus")),
-        help="Corpus directory (CORPUS_OUT or ./corpus)",
     )
     compact.add_argument(
         "--budget",
@@ -926,6 +927,30 @@ def main(argv=None):
         help="Pack cited passages into a token budget (BM25 by default)",
     )
     one.add_argument("query")
+    one.add_argument(
+        "--stats", action="store_true", help="Report budget, usage and counting mode on stderr"
+    )
+    if argv and argv[0] not in {"add", "search", "context", "-h", "--help"}:
+        advanced_commands(sub, make, compact)
+    args = cli.parse_args(argv)
+    return dispatch(cli, args)
+
+
+def advanced_commands(sub, make, compact):
+    sub.add_parser("doctor", help="List available optional tools and OCR languages")
+    vocab = sub.add_parser(
+        "fetch-tokenizer", help="Cache an optional token vocabulary for offline use"
+    )
+    vocab.add_argument("--encoding", choices=list(context.VOCABS), default="o200k_base")
+    download = sub.add_parser(
+        "fetch-model", help="Download and verify the pinned multilingual E5 model"
+    )
+    download.add_argument("--model", type=Path, required=True)
+    build_cmd = sub.add_parser("build", parents=[make], help="Index with explicit paths")
+    check = sub.add_parser("verify", help="Compare the source and output hashes")
+    for cmd in (build_cmd, check):
+        cmd.add_argument("--out", type=Path, required=True)
+        cmd.add_argument("--src", type=Path, required=True)
     worker = sub.add_parser(
         "serve",
         parents=[compact],
@@ -937,10 +962,9 @@ def main(argv=None):
         action="store_true",
         help="Read plain questions and print context. Type /quit to exit.",
     )
-    one.add_argument(
-        "--stats", action="store_true", help="Report budget, usage and counting mode on stderr"
-    )
-    args = cli.parse_args(argv)
+
+
+def dispatch(cli, args):
     if args.command == "fetch-tokenizer":
         context.counter(args.encoding, fetch=True)
         print(dump({"encoding": args.encoding, "cached": True}))

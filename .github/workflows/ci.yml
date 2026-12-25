@@ -40,7 +40,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Check the dependency-free CLI
-        run: python -S scripts/corpus.py doctor
+        run: |
+          python -S scripts/corpus.py doctor
+          python -S -m unittest discover -s tests -p test_simple_cli.py
       - name: Install document test dependencies
         run: python -m pip install ".[documents]" reportlab numpy
       - name: Exercise exact token budgets on Linux

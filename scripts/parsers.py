@@ -13,6 +13,7 @@ import zipfile
 import zlib
 from collections import Counter
 from contextlib import closing
+from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -35,14 +36,29 @@ def find_tool(names, windows_files):
     return None
 
 
-PANDOC = shutil.which("pandoc")
-if not PANDOC and find_spec("pypandoc"):
+@lru_cache(maxsize=1)
+def pandoc_path():
+    """Check PATH first and probe the optional bundle only when needed."""
+    path = shutil.which("pandoc")
+    if path or not find_spec("pypandoc"):
+        return path
     from pypandoc import get_pandoc_path
 
     try:
-        PANDOC = get_pandoc_path()
+        return get_pandoc_path()
     except OSError:
-        pass
+        return None
+
+
+def _require_pandoc():
+    path = pandoc_path()
+    if not path:
+        raise ImportError(
+            'Pandoc. Add pandoc to PATH or run python -m pip install ".[pandoc]" in the project'
+        )
+    return path
+
+
 PDFTOTEXT = shutil.which("pdftotext")
 PDFTOPPM = shutil.which("pdftoppm")
 TESSERACT = find_tool(("tesseract",), ("Tesseract-OCR/tesseract.exe",))
@@ -281,7 +297,7 @@ def _ocr_with_rotation(img_path: Path, langs: str):
 def _ocr_once(img_path: Path, langs: str):
     """tesseract TSV로 줄 단위 텍스트와 평균 신뢰도를 얻는다."""
     if not TESSERACT:
-        return None, None, "tesseract 없음"
+        return None, None, "Install Tesseract and the requested OCR language data"
     # 텍스트는 tesseract txt 출력을 그대로 쓴다 (한국어는 TSV가 음절 단위로 쪼개져 단어 재조립 시 띄어쓰기가 깨짐).
     # TSV는 평균 신뢰도 계산에만 쓴다. 한 번 실행으로 두 출력을 함께 만든다.
     with tempfile.TemporaryDirectory() as td:
@@ -407,7 +423,7 @@ def _parse_pdf(p: Path, opt, r: Result) -> Result:
         if opt.ocr and PDFTOPPM and not opt.errors:
             r.status = "ok_with_ocr"
         elif opt.ocr and not PDFTOPPM:
-            r.warnings.append("Install pdftoppm for PDF OCR")
+            r.warnings.append("Add Poppler pdftoppm to PATH for PDF OCR")
         r.warnings.append(f"텍스트 레이어가 빈 페이지: {empty}")
     return r
 
@@ -430,7 +446,9 @@ def media_ocr(zf: zipfile.ZipFile, prefix: str, opt) -> str:
 def parse_docx(p: Path, opt, source_label=None) -> Result:
     r = Result()
     r.parser = "pandoc docx→gfm"
-    code, out, err = run([PANDOC, "-f", "docx", "-t", "gfm", "--wrap=none", long_path(p)])
+    code, out, err = run(
+        [_require_pandoc(), "-f", "docx", "-t", "gfm", "--wrap=none", long_path(p)]
+    )
     if code != 0:
         r.status, r.warnings = "failed", ["Conversion failed"]
         return r
@@ -568,7 +586,7 @@ def parse_xlsx(p: Path, opt) -> Result:
     r = Result()
     r.parser = "pandoc xlsx→gfm"
     code, out, err = run(
-        [PANDOC, "-f", "xlsx", "-t", "gfm", "--wrap=none", long_path(p)], timeout=300
+        [_require_pandoc(), "-f", "xlsx", "-t", "gfm", "--wrap=none", long_path(p)], timeout=300
     )
     if code != 0:
         r.status, r.warnings = "failed", ["Conversion failed"]
@@ -765,7 +783,7 @@ def parse_html(p: Path, opt) -> Result:
         raw = f.read()
     text, enc = decode_text(raw)
     code, out, err = run(
-        [PANDOC, "-f", "html", "-t", "gfm", "--wrap=none"],
+        [_require_pandoc(), "-f", "html", "-t", "gfm", "--wrap=none"],
         input_bytes=text.encode("utf-8"),
     )
     if code != 0:
@@ -866,12 +884,15 @@ def parse_file(p: Path, rel: Path, ext: str, size: int, opt) -> Result:
 
     if ext == ".doc" and (not opt.legacy_doc or not SOFFICE):
         return parse_doc(p, opt)
-    if ext in {".docx", ".xlsx", ".doc"} | HTML_EXT and not PANDOC:
-        raise ImportError("pandoc")
+    if ext in {".docx", ".xlsx", ".doc"} | HTML_EXT:
+        _require_pandoc()
     if ext == ".pdf" and not PDFTOTEXT and not find_spec("pypdf"):
-        raise ImportError("pdftotext or pypdf")
+        raise ImportError(
+            "PDF text extractor. Add Poppler pdftotext to PATH or run "
+            'python -m pip install ".[pdf]" in the project'
+        )
     if ext == ".hwp" and not find_spec("olefile"):
-        raise ImportError("olefile")
+        raise ImportError('olefile. Run python -m pip install ".[hwp]" in the project')
     if cat == "build_or_binary" and ext not in TEXT_EXT | set(CODE_LANG):
         r = Result()
         r.parser, r.status = "metadata-only", "metadata_only"

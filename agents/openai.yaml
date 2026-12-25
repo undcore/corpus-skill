@@ -1,4 +1,4 @@
 interface:
   display_name: "Corpus CLI"
-  short_description: "Retrieve local evidence within a token budget"
-  default_prompt: "Use $corpus-skill to retrieve up to 1,000 tokens of evidence with corpus context. Cite sources and flag missing evidence."
+  short_description: "Search local documents and retrieve cited excerpts"
+  default_prompt: "Use $corpus-skill to gather up to 1,000 tokens of cited evidence for my question. Cite the original sources and flag gaps."

@@ -60,6 +60,15 @@ def verify_python(wheel, source, version):
             require(meta["Name"] == "corpus-skill" and meta["Version"] == version, "Wrong package")
             require(meta["License-Expression"] == "MIT", "Expected MIT license metadata")
             require(meta.get_all("License-File") == ["LICENSE"], "Missing LICENSE metadata")
+            require(
+                all("extra ==" in dep for dep in meta.get_all("Requires-Dist", [])),
+                "Base CLI must have no runtime dependencies",
+            )
+            require(
+                {"pdf", "hwp", "ocr", "pandoc", "documents", "tokens", "semantic"}
+                <= set(meta.get_all("Provides-Extra", [])),
+                "Missing optional install groups",
+            )
 
         for name in SKILL:
             if name == "LICENSE":
@@ -106,7 +115,7 @@ def build_skill(path):
                 )
             )
 
-        require(run("build", "--src", "notes")["files"] == 1, "Skill build failed")
+        require(run("add", "notes")["files"] == 1, "Skill add failed")
         require(run("verify", "--src", "notes")["outputs"] == "intact", "Verification failed")
         require(run("search", "일정")["source"] == "example.txt", "Skill search failed")
         hit = run("search", "--mode", "bm25", "확정된 회의일정")
