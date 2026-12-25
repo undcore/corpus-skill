@@ -48,6 +48,20 @@ Read `stats.evidence` separately from the extraction type on each citation. `sta
 
 The last three states produce empty stdout. You can skip the downstream model call. This is a relevance estimate. Similar topics may pass without answering the question, and paraphrases may be missed. The filter checks content-term coverage for each phrasing. For vector modes it also considers the pinned E5 cosine and its gap from the fifth eligible neighbour (last if fewer), separately for each phrasing. Similarity applies to a passage as a whole, so inspect clipped text.
 
+## Automatic and selective refresh
+
+Start with an ordinary build. Keep the same source, output, conversion flags and model on later runs. No background process is installed.
+
+```sh
+corpus build --src notes --out corpus
+corpus build --src notes --out corpus --only "meeting.md" --only "papers"
+corpus build --src notes --out corpus --watch --interval 5 --audit-seconds 900
+```
+
+- **One-off selection.** Repeat `--only` for exact source-relative files or directories, including deleted paths. For a move include both names. Paths are case-sensitive. Other documents stay at their last indexed version, including edits and deletions. Run `verify` to see pending changes. A full build is required for initial setup, changed settings or duplicate ownership outside the selection.
+- **Foreground watch.** A full build runs on startup. Every five seconds by default, the process polls file metadata. Two consecutive matching observations trigger a batched refresh. It checks the entire corpus again every 900 seconds by default to catch edits with unchanged metadata. The interval is measured between checks, so long builds can delay detection. Ignore rules, OCR transcript changes and duplicate dependencies can trigger full checks. Stop with Ctrl+C. Stop the watcher before refreshing the same corpus elsewhere. If it exits on an error, resolve the problem and restart.
+- **Cost and scope.** Each build prints a JSON line with `scope` (`all` or `selected`) and `checked_sources`, the number of current source files selected for hashing. Managed outputs are still verified and the directory tree is scanned. A smaller selection does not guarantee a faster build. For infrequent edits use a manual refresh to avoid idle polling. Use a full build before relying on a time-sensitive result.
+
 ## Optional agent integration
 
 Place the extracted skill directory in `.agents/skills/corpus-skill` for Codex or `.claude/skills/corpus-skill` for Claude Code. The skill calls the same CLI and guides the agent to check and cite the returned evidence. You can run every command without an agent.

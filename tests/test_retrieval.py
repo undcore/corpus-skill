@@ -45,6 +45,105 @@ class RetrievalTests(unittest.TestCase):
     def note(self, name, value):
         (self.src / name).write_text(value, encoding="utf-8")
 
+    def test_partial_keeps_unselected_edits_and_deletions_pending(self):
+        self.note("a", "alpha")
+        self.note("b", "bravo")
+        self.note("c", "charlie")
+        self.call("build")
+        self.note("a", "changed")
+        self.note("b", "pending")
+        (self.src / "c").unlink()
+        (self.src / "notes").mkdir()
+        self.note("notes/new.txt", "fresh")
+        report = self.call("build", "--only", "a", "--only", "notes")[0]
+        self.assertEqual(report["checked_sources"], 2)
+        self.assertTrue(self.ranked("fresh"))
+        self.assertTrue(self.ranked("changed"))
+        self.assertTrue(self.ranked("bravo"))
+        self.assertTrue(self.ranked("charlie"))
+        self.assertFalse(self.ranked("pending"))
+        self.call("build", "--only", "c")
+        self.assertFalse(self.ranked("charlie"))
+        self.call("build")
+        self.assertTrue(self.ranked("pending"))
+        self.call("verify")
+
+    def test_only_guards_configuration_and_duplicate_promotion(self):
+        self.note("a", "duplicate")
+        self.note("b", "duplicate")
+        self.call("build")
+        for bad in ("../a", str(self.src / "a"), "missing", "."):
+            with self.assertRaises(ValueError):
+                self.call("build", "--only", bad)
+        (self.src / "a").unlink()
+        with self.assertRaises(c.NeedsFull):
+            self.call("build", "--only", "a")
+        self.call("build", "--only", "a", "--only", "b")
+        self.assertEqual(self.ranked("duplicate")[0]["source"], "b")
+        self.note(".corpusignore", "b")
+        with self.assertRaises(c.NeedsFull):
+            self.call("build", "--only", "b")
+
+    def test_watch_batches_and_full_audit(self):
+        self.note("a", "first")
+        self.note("b", "bravo")
+        output = io.StringIO()
+
+        def ticks():
+            self.note("a", "second")
+            yield
+            self.note("a", "third version")
+            yield
+            yield
+            self.note("b", "delta")
+            yield
+            raise KeyboardInterrupt
+
+        sequence = ticks()
+        with (
+            patch.object(c.time, "sleep", side_effect=lambda _: next(sequence)),
+            patch.object(c.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 4]),
+            redirect_stdout(output),
+        ):
+            code = c.main(
+                [
+                    "build",
+                    "--src",
+                    str(self.src),
+                    "--out",
+                    str(self.out),
+                    "--watch",
+                    "--interval",
+                    "1",
+                    "--audit-seconds",
+                    "4",
+                ]
+            )
+        self.assertEqual(code, 130)
+        events = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual([e["checked_sources"] for e in events], [2, 1, 2])
+        self.assertTrue(self.ranked("third"))
+        self.assertTrue(self.ranked("delta"))
+
+    def test_busy_database_does_not_publish_a_new_manifest(self):
+        self.note("memo", "old")
+        self.call("build")
+        before = c.inventory(self.out)
+        self.note("memo", "new")
+        replace = Path.replace
+
+        def busy(path, target):
+            if path.name == r.INDEX:
+                raise PermissionError("busy")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", busy), patch.object(c.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                self.call("build")
+        self.assertEqual(c.inventory(self.out), before)
+        self.call("build")
+        self.call("verify")
+
     def test_unchanged_build_skips_staging_but_checks_content(self):
         self.note("note.txt", "before")
         initial = self.call("build")[0]

@@ -6,10 +6,15 @@ import hashlib
 import json
 import os
 import re
+import signal
+import stat
 import sys
 import tempfile
+import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +46,8 @@ UTF = "utf-8"
 # Its extractor and SQLite layout are compatible. Still require matching
 # parsers/editions and all conversion settings. Unknown revisions rebuild.
 PRIOR_BUILDER = {
+    "cf1abb9cbb1c9a3d2c95e3bc09111991cb8240edce0d29e6bc322e85935916b6",
+    "d56ed6296a506f289d570a63638e118df0dd58d93ea7be21556f20ef319ca01c",
     "4f4ea9766a9aebca80dc47e0995f1e045a1c82687f094e690c5976025095579f",
     "c55f3c9400be65eafea6fb6cbc53d7592935e72c814327f0509a8d1e40a1751a",
 }
@@ -68,7 +75,7 @@ linked = retrieval.linked
 md_name = retrieval.md_name
 
 
-def scan(src, extra, include_sqlite=False):
+def scan(src, extra, include_sqlite=False, *, stamps=None):
     rules = DEFAULTS + extra + ([] if include_sqlite else DATABASES)
     ignore = src / ".corpusignore"
     if ignore.is_file() and not linked(ignore):
@@ -81,20 +88,37 @@ def scan(src, extra, include_sqlite=False):
     files = {}
     skipped = 0
 
-    def walk(folder):
+    patterns = [
+        re.compile("|".join(fnmatch.translate(rule) for rule in rules if ("/" in rule) == slash))
+        if any(("/" in rule) == slash for rule in rules)
+        else None
+        for slash in (False, True)
+    ]
+
+    def walk(folder, prefix=""):
         nonlocal skipped
-        for path in sorted(folder.iterdir()):
-            rel = path.relative_to(src).as_posix()
-            if linked(path) or any(
-                fnmatch.fnmatchcase((rel if "/" in rule else path.name).casefold(), rule)
-                for rule in rules
+        with os.scandir(folder) as entries:
+            ordered = sorted(entries, key=lambda e: e.name)
+        for entry in ordered:
+            rel = prefix + entry.name
+            if any(
+                pat and pat.match(value.casefold())
+                for pat, value in zip(patterns, (entry.name, rel))
             ):
                 skipped += 1
                 continue
-            if path.is_dir():
-                walk(path)
-            elif path.is_file():
-                files[rel] = path
+            info = entry.stat(follow_symlinks=False)
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                skipped += 1
+            elif stat.S_ISDIR(info.st_mode):
+                walk(entry.path, rel + "/")
+            elif stat.S_ISREG(info.st_mode):
+                files[rel] = Path(entry.path)
+                if stamps is not None:
+                    stamps[rel] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
             else:
                 skipped += 1
 
@@ -309,7 +333,46 @@ def unchanged_summary(rows, skipped, chunks, fmt):
     return summary
 
 
-def build(args, src, out, meta, old):
+@contextmanager
+def finish_publication():
+    """Defer Ctrl+C during the short multi-file replacement step."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    interrupted = []
+    previous = signal.signal(signal.SIGINT, lambda *args: interrupted.append(True))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt
+
+
+class NeedsFull(ValueError):
+    """A global setting or duplicate dependency crosses a requested scope."""
+
+
+def ignore_hash(src):
+    path = src / ".corpusignore"
+    return p.sha256_of(path) if path.is_file() and not linked(path) else None
+
+
+def selection(paths, keys):
+    wanted = set()
+    for value in paths:
+        path = Path(value)
+        if path.anchor or ".." in path.parts or not path.parts:
+            raise ValueError("Use a source-relative file or directory for --only")
+        key = path.as_posix()
+        hits = {name for name in keys if name == key or name.startswith(key + "/")}
+        if not hits:
+            raise ValueError(f"Unknown or excluded --only path: {key}")
+        wanted.update(hits)
+    return wanted
+
+
+def build(args, src, out, meta, old, *, detected=None):
     existing = semantic.stored_format(meta)
     fmt = args.vector_format or meta.get("vector_format", semantic.DEFAULT_FORMAT)
     filename = semantic.FORMATS[fmt]
@@ -348,7 +411,30 @@ def build(args, src, out, meta, old):
         transcripts=trans,
         code=[p.sha256_of(Path(f)) for f in (__file__, p.__file__)],
     )
+    ignore = ignore_hash(src)
     files, skipped = scan(src, args.exclude, args.include_sqlite)
+    if ignore != ignore_hash(src):
+        raise ValueError("Ignore rules changed during scan. Retry the build")
+    only = getattr(args, "only", None)
+    scope = detected
+    if only:
+        scope = selection(only, files.keys() | old.keys())
+    saved = meta.get("config", {})
+    same_config = compatible(saved.get("code"), config["code"], PRIOR_BUILDER) and (
+        dict(saved, code=config["code"]) == config
+    )
+    if scope is not None:
+        if (
+            not same_config
+            or args.exclude != meta.get("exclude")
+            or args.include_sqlite != meta.get("include_sqlite")
+            or ignore != meta.get("ignore_hash")
+            or bool(existing) != bool(model)
+            or (existing and (existing != fmt or meta.get("embedding") != semantic.MODEL_ID))
+        ):
+            raise NeedsFull("Run a full build with matching settings before selective refresh")
+        files = {k: v for k, v in files.items() if k in scope}
+        files.update({k: None for k in old if k not in scope})
 
     # Prefer searchable first-party content as the canonical copy.
     def priority(key):
@@ -360,13 +446,17 @@ def build(args, src, out, meta, old):
     first = {}
     jobs = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for key, sha in zip(files, pool.map(p.sha256_of, files.values())):
+        hashes = pool.map(p.sha256_of, (path for path in files.values() if path is not None))
+        for key, path in files.items():
+            sha = next(hashes) if path is not None else old[key]["sha256"]
+            if path is None and old[key].get("duplicate_of") != first.get(sha):
+                raise NeedsFull("Duplicate ownership changed outside --only. Run a full build")
             jobs.append((key, sha, first.get(sha)))
             first.setdefault(sha, key)
     previous = meta.get("outputs", {})
-    saved = meta.get("config", {})
-    same_config = compatible(saved.get("code"), config["code"], PRIOR_BUILDER) and (
-        dict(saved, code=config["code"]) == config
+    metrics = dict(
+        checked_sources=sum(v is not None for v in files.values()),
+        scope="selected" if scope is not None else "all",
     )
     index = retrieval.INDEX
     index_code = [p.sha256_of(Path(m.__file__)) for m in (retrieval, retrieval.editions)]
@@ -381,7 +471,7 @@ def build(args, src, out, meta, old):
         and (prev := old.get(key))
         and prev["sha256"] == sha
         and prev.get("duplicate_of") == dup
-        and prev["status"] not in {"failed", "unsupported"}
+        and (files[key] is None or prev["status"] not in {"failed", "unsupported"})
     }
     unchanged = can_reuse and len(reused) == len(files) and list(old) == list(files)
     reusable = existing and meta.get("embedding") == semantic.MODEL_ID
@@ -392,9 +482,13 @@ def build(args, src, out, meta, old):
         and args.exclude == meta.get("exclude")
         and args.include_sqlite == meta.get("include_sqlite")
         and skipped == meta.get("skipped")
+        and ignore == meta.get("ignore_hash")
     ):
         # load() already checked every output. No staging or writes on a no-op.
-        print(dump(unchanged_summary(old.values(), skipped, meta["chunks"], existing)))
+        print(
+            dump(unchanged_summary(old.values(), skipped, meta["chunks"], existing) | metrics),
+            flush=True,
+        )
         return 0
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".corpus-") as temp:
@@ -466,6 +560,7 @@ def build(args, src, out, meta, old):
             config=config,
             exclude=args.exclude,
             skipped=skipped,
+            ignore_hash=ignore,
             outputs=outputs,
         )
         if model:
@@ -474,20 +569,95 @@ def build(args, src, out, meta, old):
         write(stage / STATE, dump(state) + "\n")
         if out.exists() and inventory(out) != previous:
             raise ValueError("Output changed during build")
-        out.mkdir(exist_ok=True)
-        for name in outputs:
-            if previous.get(name) != outputs[name]:
-                (out / name).parent.mkdir(exist_ok=True)
-                (stage / name).replace(out / name)
-        for name in previous.keys() - outputs.keys():
-            (out / name).unlink()
-        (stage / STATE).replace(out / STATE)
+        with finish_publication():
+            out.mkdir(exist_ok=True)
+            # A Windows reader may still hold the old SQLite file. Try this
+            # replacement before publishing any manifest or Markdown changes.
+            for name in sorted(outputs, key=lambda name: name != index):
+                if previous.get(name) != outputs[name]:
+                    (out / name).parent.mkdir(exist_ok=True)
+                    for attempt in range(5):
+                        try:
+                            (stage / name).replace(out / name)
+                            break
+                        except PermissionError:
+                            if name != index or attempt == 4:
+                                raise
+                            time.sleep(0.1)
+            for name in previous.keys() - outputs.keys():
+                (out / name).unlink()
+            (stage / STATE).replace(out / STATE)
         summary.update(
             reused=len(reused),
             removed=len(old.keys() - files.keys()),
         )
-        print(dump(summary))
+        print(dump(summary | metrics), flush=True)
         return int(any(row["status"] in {"failed", "unsupported"} for row in rows))
+
+
+def snapshot(args, src):
+    if linked(src) or not src.is_dir():
+        raise ValueError("Watch source missing or replaced by link")
+    stamps = {}
+    _, skipped = scan(src, args.exclude, args.include_sqlite, stamps=stamps)
+    trans = {}
+    if args.transcripts:
+        trans = {
+            f.name: p.sha256_of(f)
+            for f in args.transcripts.glob("*.md")
+            if not linked(f) and re.fullmatch(r"[a-f0-9]{64}\.md", f.name)
+        }
+    return stamps, (ignore_hash(src), trans, skipped)
+
+
+def watch(args, src, out, meta, rows):
+    """Keep only pre-build snapshots. Periodic hashing catches silent edits."""
+    baseline = snapshot(args, src)
+    code = build(args, src, out, meta, rows)
+    if code:
+        return code
+    deadline = time.monotonic() + args.audit_seconds
+    last = baseline
+    print("Watching. Press Ctrl+C to stop.", file=sys.stderr, flush=True)
+    while True:
+        time.sleep(args.interval)
+        try:
+            current = snapshot(args, src)
+        except FileNotFoundError:
+            if not src.is_dir():
+                raise
+            continue
+        stamps, settings = current
+        prior, previous = baseline
+        audit = time.monotonic() >= deadline
+        changed = {k for k in stamps.keys() | prior.keys() if stamps.get(k) != prior.get(k)}
+        stable = {k for k in changed if stamps.get(k) == last[0].get(k)}
+        settled = settings == last[1]
+        last = current
+        if not audit and not (stable or (settings != previous and settled)):
+            continue
+        full = audit or settings != previous
+        meta, rows = load(out, src)
+        if linked(src) or not src.is_dir():
+            raise ValueError("Watch source unavailable")
+        try:
+            code = build(args, src, out, meta, rows, detected=None if full else stable)
+        except NeedsFull:
+            code = build(args, src, out, meta, rows)
+            full = True
+        if code:
+            return code
+        if full:
+            baseline = current
+            deadline = time.monotonic() + args.audit_seconds
+        else:
+            prior = prior.copy()
+            for key in stable:
+                if key in stamps:
+                    prior[key] = stamps[key]
+                else:
+                    prior.pop(key, None)
+            baseline = prior, previous
 
 
 def verify(src, meta, rows):
@@ -680,6 +850,20 @@ def main(argv=None):
     make.add_argument("--legacy-doc", action="store_true", help="Allow local LibreOffice for .doc")
     make.add_argument("--workers", type=int, default=4)
     make.add_argument("--force", action="store_true", help="Reparse all included sources")
+    scope = make.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--only",
+        action="append",
+        metavar="PATH",
+        help="Refresh a relative file or directory in an existing corpus (repeatable)",
+    )
+    scope.add_argument(
+        "--watch", action="store_true", help="Build once, then refresh stable changes until Ctrl+C"
+    )
+    make.add_argument("--interval", type=float, help="Seconds between watch polls (default 5)")
+    make.add_argument(
+        "--audit-seconds", type=float, help="Seconds between full watch checks (default 900)"
+    )
     find.add_argument(
         "--mode",
         choices=service.MODES,
@@ -801,6 +985,15 @@ def main(argv=None):
         return verify(src, *load(out, src))
     if not 1 <= args.workers <= 64:
         cli.error("Use 1 to 64 workers")
+    if (args.only or args.watch) and (args.preview or args.force or args.drop_vectors):
+        cli.error("Use a separate build for preview, force or dropping vectors")
+    if not args.watch and (args.interval is not None or args.audit_seconds is not None):
+        cli.error("Polling options require --watch")
+    if args.watch:
+        args.interval = 5 if args.interval is None else args.interval
+        args.audit_seconds = 900 if args.audit_seconds is None else args.audit_seconds
+        if not 0.1 <= args.interval <= args.audit_seconds <= 86400:
+            cli.error("Use 0.1 <= interval <= audit-seconds <= 86400")
     if args.transcripts:
         tr = args.transcripts.resolve()
         if any(tr.is_relative_to(d) or d.is_relative_to(tr) for d in (src, out)):
@@ -812,6 +1005,11 @@ def main(argv=None):
         files, skipped = scan(src, args.exclude, args.include_sqlite)
         print(dump({"included": list(files), "skipped": skipped}))
         return 0
+    if args.watch:
+        try:
+            return watch(args, src, out, meta, rows)
+        except KeyboardInterrupt:
+            return 130
     return build(args, src, out, meta, rows)
 
 
